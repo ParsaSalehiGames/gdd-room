@@ -8,6 +8,7 @@ import {
   attachUserMiddleware,
   loginRateLimiter,
   hasAnyUsers,
+  isRegistrationOpen,
   listPublicUsers,
   findUserByUsername,
   registerUser,
@@ -34,7 +35,10 @@ import {
 import {
   VPS_MODE,
   WORKSPACES_ROOT,
+  getUserProjectRole,
   canUserAccessProject,
+  canUserWriteProject,
+  canUserManageProject,
   listProjects,
   findProjectById,
   getProjectDetails,
@@ -125,11 +129,23 @@ function requireAuthIfVps(req, res, next) {
   next();
 }
 
+function requireAdminIfVps(req, res, next) {
+  if (VPS_MODE) {
+    if (!req.user) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+    if (req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Admin privileges required' });
+    }
+  }
+  next();
+}
+
 // Health
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
-    name: 'StudioLite',
+    name: 'GDD Room',
     version: '0.2.0',
     apiVersion: SERVER_API_VERSION,
     isSea: IS_SEA,
@@ -149,11 +165,14 @@ app.post('/api/shutdown', (_req, res) => {
 // Multi-User Auth
 app.get('/api/auth/me', async (req, res) => {
   try {
+    const hasUsers = await hasAnyUsers();
+    const registrationOpen = await isRegistrationOpen(req.user);
     res.json({
       vpsMode: VPS_MODE,
       required: VPS_MODE,
       user: req.user || null,
-      hasUsers: await hasAnyUsers(),
+      hasUsers,
+      registrationOpen,
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -162,10 +181,17 @@ app.get('/api/auth/me', async (req, res) => {
 
 app.post('/api/auth/register', loginRateLimiter, async (req, res) => {
   try {
+    if (!(await isRegistrationOpen(req.user))) {
+      return res
+        .status(403)
+        .json({ error: 'Public registration is disabled. Ask a studio admin to create an account.' });
+    }
     const { username, password, displayName } = req.body || {};
     const user = await registerUser({ username, password, displayName });
-    const token = await createSessionToken(user.id);
-    setSessionCookie(req, res, token);
+    if (!req.user) {
+      const token = await createSessionToken(user.id);
+      setSessionCookie(req, res, token);
+    }
     res.json({ user });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -200,8 +226,8 @@ app.get('/api/auth/users', requireAuthIfVps, async (_req, res) => {
   }
 });
 
-// Local .env settings
-app.get('/api/env', requireAuthIfVps, async (_req, res) => {
+// Local .env settings (Admin-only in VPS mode)
+app.get('/api/env', requireAdminIfVps, async (_req, res) => {
   try {
     res.json(await getMaskedEnv());
   } catch (err) {
@@ -209,7 +235,7 @@ app.get('/api/env', requireAuthIfVps, async (_req, res) => {
   }
 });
 
-app.put('/api/env', requireAuthIfVps, async (req, res) => {
+app.put('/api/env', requireAdminIfVps, async (req, res) => {
   try {
     const updated = await saveEnvKeys(req.body || {});
     res.json(updated);
@@ -218,7 +244,7 @@ app.put('/api/env', requireAuthIfVps, async (req, res) => {
   }
 });
 
-app.post('/api/env/test', requireAuthIfVps, async (req, res) => {
+app.post('/api/env/test', requireAdminIfVps, async (req, res) => {
   try {
     const provider = String(req.body?.provider || '');
     res.json(await testProviderKey(provider));
@@ -264,8 +290,8 @@ app.delete('/api/projects/:id', requireAuthIfVps, async (req, res) => {
   try {
     const project = await findProjectById(req.params.id);
     if (!project) return res.status(404).json({ error: 'Project not found' });
-    if (!canUserAccessProject(project, req.user, VPS_MODE)) {
-      return res.status(403).json({ error: 'Access denied to this project' });
+    if (!canUserManageProject(project, req.user, VPS_MODE)) {
+      return res.status(403).json({ error: 'Only project owners or admins can remove a project' });
     }
     res.json(await removeProject(req.params.id));
   } catch (err) {
@@ -273,7 +299,7 @@ app.delete('/api/projects/:id', requireAuthIfVps, async (req, res) => {
   }
 });
 
-// Helper middleware to resolve active project
+// Helper middleware to resolve active project and enforce RBAC
 async function requireProject(req, res, next) {
   if (VPS_MODE && !req.user) {
     return res.status(401).json({ error: 'Authentication required' });
@@ -284,11 +310,26 @@ async function requireProject(req, res, next) {
     return res.status(403).json({ error: 'Access denied to this project' });
   }
   req.project = project;
+  req.projectRole = getUserProjectRole(project, req.user, VPS_MODE);
+  next();
+}
+
+function requireProjectWrite(req, res, next) {
+  if (!canUserWriteProject(req.project, req.user, VPS_MODE)) {
+    return res.status(403).json({ error: 'Write access required (viewer role is read-only)' });
+  }
+  next();
+}
+
+function requireProjectManage(req, res, next) {
+  if (!canUserManageProject(req.project, req.user, VPS_MODE)) {
+    return res.status(403).json({ error: 'Project owner or admin privileges required' });
+  }
   next();
 }
 
 // Project Visibility & Team Members
-app.put('/api/projects/:id/visibility', requireProject, async (req, res) => {
+app.put('/api/projects/:id/visibility', requireProject, requireProjectManage, async (req, res) => {
   try {
     const visibility = String(req.body?.visibility || '');
     const updated = await updateProjectVisibility(req.project.id, visibility);
@@ -299,7 +340,7 @@ app.put('/api/projects/:id/visibility', requireProject, async (req, res) => {
   }
 });
 
-app.post('/api/projects/:id/members', requireProject, async (req, res) => {
+app.post('/api/projects/:id/members', requireProject, requireProjectManage, async (req, res) => {
   try {
     const username = String(req.body?.username || '').trim();
     const role = String(req.body?.role || 'editor');
@@ -318,7 +359,7 @@ app.post('/api/projects/:id/members', requireProject, async (req, res) => {
   }
 });
 
-app.delete('/api/projects/:id/members/:userId', requireProject, async (req, res) => {
+app.delete('/api/projects/:id/members/:userId', requireProject, requireProjectManage, async (req, res) => {
   try {
     const updated = await removeProjectMember(req.project.id, req.params.userId);
     broadcastProjectSync(req.project.id, 'meta', req);
@@ -390,16 +431,24 @@ app.get('/api/projects/:id/file', requireProject, async (req, res) => {
   }
 });
 
-app.put('/api/projects/:id/file', requireProject, async (req, res) => {
+app.put('/api/projects/:id/file', requireProject, requireProjectWrite, async (req, res) => {
   try {
-    const { path: relPath, content } = req.body || {};
+    const { path: relPath, content, baseRevision } = req.body || {};
     if (!relPath || typeof content !== 'string') {
       return res.status(400).json({ error: 'Fields "path" and "content" are required' });
     }
-    const result = await writeProjectFile(req.project.folderPath, relPath, content);
+    const result = await writeProjectFile(req.project.folderPath, relPath, content, { baseRevision });
     broadcastProjectSync(req.project.id, 'files', req);
     res.json(result);
   } catch (err) {
+    if (err.code === 'CONFLICT') {
+      return res.status(409).json({
+        error: err.message,
+        conflict: true,
+        currentRevision: err.currentRevision,
+        currentContent: err.currentContent,
+      });
+    }
     res.status(400).json({ error: err.message });
   }
 });
@@ -420,7 +469,7 @@ app.get('/api/projects/:id/tasks', requireProject, async (req, res) => {
   }
 });
 
-app.put('/api/projects/:id/tasks', requireProject, async (req, res) => {
+app.put('/api/projects/:id/tasks', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const markdown = serializeTaskBoard(req.body || { columns: [] });
     await writeProjectFile(req.project.folderPath, 'TASK_BOARD.md', markdown);
@@ -440,7 +489,7 @@ app.get('/api/projects/:id/meta', requireProject, async (req, res) => {
   }
 });
 
-app.put('/api/projects/:id/meta', requireProject, async (req, res) => {
+app.put('/api/projects/:id/meta', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const updated = await writeProjectMeta(req.project.folderPath, req.body || {});
     broadcastProjectSync(req.project.id, 'meta', req);
@@ -451,7 +500,7 @@ app.put('/api/projects/:id/meta', requireProject, async (req, res) => {
 });
 
 // Quick Launch (Explorer, VS Code, Engine)
-app.post('/api/projects/:id/launch', requireProject, async (req, res) => {
+app.post('/api/projects/:id/launch', requireProject, requireProjectWrite, async (req, res) => {
   if (VPS_MODE) {
     return res.status(403).json({ error: 'Disabled in VPS mode for security' });
   }
@@ -472,7 +521,7 @@ app.get('/api/projects/:id/balance', requireProject, async (req, res) => {
   }
 });
 
-app.put('/api/projects/:id/balance', requireProject, async (req, res) => {
+app.put('/api/projects/:id/balance', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const saved = await writeBalanceData(req.project.folderPath, req.body || {});
     broadcastProjectSync(req.project.id, 'balance', req);
@@ -498,7 +547,7 @@ app.get('/api/projects/:id/devlog', requireProject, async (req, res) => {
   }
 });
 
-app.put('/api/projects/:id/devlog', requireProject, async (req, res) => {
+app.put('/api/projects/:id/devlog', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const list = Array.isArray(req.body) ? req.body : [];
     const md = serializeDevlog(list);
@@ -519,7 +568,7 @@ app.get('/api/projects/:id/sfx', requireProject, async (req, res) => {
   }
 });
 
-app.post('/api/projects/:id/sfx/upload', requireProject, async (req, res) => {
+app.post('/api/projects/:id/sfx/upload', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const { filename, dataUrl } = req.body || {};
     if (!filename || typeof dataUrl !== 'string') {
@@ -553,7 +602,7 @@ app.get('/api/projects/:id/dialogue', requireProject, async (req, res) => {
   }
 });
 
-app.put('/api/projects/:id/dialogue', requireProject, async (req, res) => {
+app.put('/api/projects/:id/dialogue', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const saved = await writeDialogueData(req.project.folderPath, req.body || {});
     broadcastProjectSync(req.project.id, 'dialogue', req);
@@ -572,7 +621,7 @@ app.get('/api/projects/:id/board', requireProject, async (req, res) => {
   }
 });
 
-app.put('/api/projects/:id/board', requireProject, async (req, res) => {
+app.put('/api/projects/:id/board', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const saved = await writeBoardData(req.project.folderPath, req.body || {});
     broadcastProjectSync(req.project.id, 'board', req);
@@ -591,7 +640,7 @@ app.get('/api/projects/:id/playtest', requireProject, async (req, res) => {
   }
 });
 
-app.put('/api/projects/:id/playtest', requireProject, async (req, res) => {
+app.put('/api/projects/:id/playtest', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const saved = await writePlaytestData(req.project.folderPath, req.body || {});
     broadcastProjectSync(req.project.id, 'playtest', req);
@@ -617,7 +666,7 @@ app.get('/api/projects/:id/ideas', requireProject, async (req, res) => {
   }
 });
 
-app.put('/api/projects/:id/ideas', requireProject, async (req, res) => {
+app.put('/api/projects/:id/ideas', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const list = Array.isArray(req.body) ? req.body : [];
     const markdown = serializeIdeas(list);
@@ -638,12 +687,12 @@ app.get('/api/projects/:id/git', requireProject, async (req, res) => {
   }
 });
 
-app.post('/api/projects/:id/git/init', requireProject, async (req, res) => {
+app.post('/api/projects/:id/git/init', requireProject, requireProjectWrite, async (req, res) => {
   const result = await runGit(req.project.folderPath, ['init']);
   res.json({ ...result, git: await getGitSummary(req.project.folderPath) });
 });
 
-app.post('/api/projects/:id/git/remote', requireProject, async (req, res) => {
+app.post('/api/projects/:id/git/remote', requireProject, requireProjectWrite, async (req, res) => {
   const url = String(req.body?.url || '').trim();
   if (!url) return res.status(400).json({ error: 'Remote URL is required' });
   const existing = await runGit(req.project.folderPath, ['remote', 'get-url', 'origin']);
@@ -653,7 +702,7 @@ app.post('/api/projects/:id/git/remote', requireProject, async (req, res) => {
   res.json({ ...result, git: await getGitSummary(req.project.folderPath) });
 });
 
-app.post('/api/projects/:id/git/commit', requireProject, async (req, res) => {
+app.post('/api/projects/:id/git/commit', requireProject, requireProjectWrite, async (req, res) => {
   const message = String(req.body?.message || '').trim();
   if (!message) return res.status(400).json({ error: 'Commit message is required' });
   const addRes = await runGit(req.project.folderPath, ['add', '-A']);
@@ -664,7 +713,7 @@ app.post('/api/projects/:id/git/commit', requireProject, async (req, res) => {
   res.json({ ...commitRes, git: await getGitSummary(req.project.folderPath) });
 });
 
-app.post('/api/projects/:id/git/suggest-commit', requireProject, async (req, res) => {
+app.post('/api/projects/:id/git/suggest-commit', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const git = await getGitSummary(req.project.folderPath);
     const diffStat = await runGit(req.project.folderPath, ['diff', '--stat']);
@@ -675,19 +724,19 @@ app.post('/api/projects/:id/git/suggest-commit', requireProject, async (req, res
   }
 });
 
-app.post('/api/projects/:id/git/pull', requireProject, async (req, res) => {
+app.post('/api/projects/:id/git/pull', requireProject, requireProjectWrite, async (req, res) => {
   const result = await runGit(req.project.folderPath, ['pull']);
   res.json({ ...result, git: await getGitSummary(req.project.folderPath) });
 });
 
-app.post('/api/projects/:id/git/push', requireProject, async (req, res) => {
+app.post('/api/projects/:id/git/push', requireProject, requireProjectWrite, async (req, res) => {
   const git = await getGitSummary(req.project.folderPath);
   const args = git.branch ? ['push', '-u', 'origin', git.branch] : ['push'];
   const result = await runGit(req.project.folderPath, args);
   res.json({ ...result, git: await getGitSummary(req.project.folderPath) });
 });
 
-app.post('/api/projects/:id/git/branch', requireProject, async (req, res) => {
+app.post('/api/projects/:id/git/branch', requireProject, requireProjectWrite, async (req, res) => {
   const { name, create } = req.body || {};
   if (!name || !String(name).trim()) return res.status(400).json({ error: 'Branch name is required' });
   const args = create ? ['checkout', '-b', String(name).trim()] : ['checkout', String(name).trim()];
@@ -722,22 +771,41 @@ app.get('/api/projects/:id/snapshots', requireProject, async (req, res) => {
   }
 });
 
-app.post('/api/projects/:id/ai/apply-edit', requireProject, async (req, res) => {
+app.post('/api/projects/:id/ai/apply-edit', requireProject, requireProjectWrite, async (req, res) => {
   try {
-    const { path: relPath, content, label } = req.body || {};
+    const { path: relPath, content, label, baseRevision } = req.body || {};
     if (!relPath || typeof content !== 'string') {
       return res.status(400).json({ error: 'Fields "path" and "content" are required' });
+    }
+    if (typeof baseRevision === 'string' && baseRevision.trim()) {
+      const current = await readProjectFile(req.project.folderPath, relPath).catch(() => null);
+      if (current && current.revision !== baseRevision.trim()) {
+        return res.status(409).json({
+          error: 'File changed on disk before AI edit was applied (revision conflict)',
+          conflict: true,
+          currentRevision: current.revision,
+          currentContent: current.content,
+        });
+      }
     }
     const snapshot = await createSnapshot(req.project.folderPath, relPath, content, label || 'AI Edit');
     const result = await writeProjectFile(req.project.folderPath, relPath, content);
     broadcastProjectSync(req.project.id, 'files', req);
     res.json({ ...result, snapshot });
   } catch (err) {
+    if (err.code === 'CONFLICT') {
+      return res.status(409).json({
+        error: err.message,
+        conflict: true,
+        currentRevision: err.currentRevision,
+        currentContent: err.currentContent,
+      });
+    }
     res.status(400).json({ error: err.message });
   }
 });
 
-app.post('/api/projects/:id/snapshots/:snapId/restore', requireProject, async (req, res) => {
+app.post('/api/projects/:id/snapshots/:snapId/restore', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const result = await restoreSnapshot(req.project.folderPath, req.params.snapId);
     broadcastProjectSync(req.project.id, 'files', req);
@@ -747,7 +815,7 @@ app.post('/api/projects/:id/snapshots/:snapId/restore', requireProject, async (r
   }
 });
 
-app.post('/api/projects/:id/run-cmd', requireProject, async (req, res) => {
+app.post('/api/projects/:id/run-cmd', requireProject, requireProjectWrite, async (req, res) => {
   if (VPS_MODE) {
     return res.status(403).json({ error: 'Disabled in VPS mode for security' });
   }
@@ -761,7 +829,7 @@ app.post('/api/projects/:id/run-cmd', requireProject, async (req, res) => {
 });
 
 // Nano Banana Concept Art (Step 3)
-app.post('/api/projects/:id/ai/image', requireProject, async (req, res) => {
+app.post('/api/projects/:id/ai/image', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const { prompt, model, style, referencePaths } = req.body || {};
     const result = await generateNanoBananaImage({
@@ -778,7 +846,10 @@ app.post('/api/projects/:id/ai/image', requireProject, async (req, res) => {
   }
 });
 
-app.post('/api/projects/:id/assets/import-download', requireProject, async (req, res) => {
+app.post('/api/projects/:id/assets/import-download', requireProject, requireProjectWrite, async (req, res) => {
+  if (VPS_MODE) {
+    return res.status(403).json({ error: 'Disabled in VPS mode for security' });
+  }
   try {
     const result = await importLatestDownloadImage(req.project.folderPath);
     broadcastProjectSync(req.project.id, 'files', req);
@@ -824,7 +895,7 @@ app.get('/api/projects/:id/asset-file', requireProject, async (req, res) => {
   }
 });
 
-app.post('/api/projects/:id/assets/upload', requireProject, async (req, res) => {
+app.post('/api/projects/:id/assets/upload', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const { filename, dataUrl } = req.body || {};
     if (!filename || typeof dataUrl !== 'string') {
@@ -847,7 +918,7 @@ app.post('/api/projects/:id/assets/upload', requireProject, async (req, res) => 
   }
 });
 
-app.delete('/api/projects/:id/assets', requireProject, async (req, res) => {
+app.delete('/api/projects/:id/assets', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const relPath = String(req.query.path || '');
     if (!relPath) return res.status(400).json({ error: 'path is required' });
@@ -877,7 +948,7 @@ app.get('/api/projects/:id/assets/trash/:trashId/file', requireProject, async (r
   }
 });
 
-app.post('/api/projects/:id/assets/trash/:trashId/restore', requireProject, async (req, res) => {
+app.post('/api/projects/:id/assets/trash/:trashId/restore', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const result = await restoreTrashedAsset(req.project.folderPath, req.params.trashId);
     broadcastProjectSync(req.project.id, 'files', req);
@@ -887,7 +958,7 @@ app.post('/api/projects/:id/assets/trash/:trashId/restore', requireProject, asyn
   }
 });
 
-app.delete('/api/projects/:id/assets/trash/:trashId', requireProject, async (req, res) => {
+app.delete('/api/projects/:id/assets/trash/:trashId', requireProject, requireProjectWrite, async (req, res) => {
   try {
     res.json(await deleteTrashedAssetPermanently(req.project.folderPath, req.params.trashId));
   } catch (err) {
@@ -905,7 +976,7 @@ app.get('/api/projects/:id/sync-state', requireProject, async (req, res) => {
   }
 });
 
-app.get('/api/antigravity/status', async (_req, res) => {
+app.get('/api/antigravity/status', requireAuthIfVps, async (_req, res) => {
   res.json(await getAntigravityStatus());
 });
 
@@ -917,7 +988,7 @@ app.get('/api/antigravity/conversations', requireAuthIfVps, async (_req, res) =>
   }
 });
 
-app.post('/api/projects/:id/antigravity/conversation', requireProject, async (req, res) => {
+app.post('/api/projects/:id/antigravity/conversation', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const { prompt, model } = req.body || {};
     const conv = await createAntigravityConversation({
@@ -932,7 +1003,7 @@ app.post('/api/projects/:id/antigravity/conversation', requireProject, async (re
   }
 });
 
-app.post('/api/projects/:id/antigravity/run', requireProject, async (req, res) => {
+app.post('/api/projects/:id/antigravity/run', requireProject, requireProjectWrite, async (req, res) => {
   if (VPS_MODE) {
     return res.status(403).json({ error: 'Disabled in VPS mode for security' });
   }
@@ -1037,7 +1108,7 @@ if (IS_SEA) {
 
 const server = app.listen(PORT, HOST, () => {
   const url = `http://${HOST}:${PORT}`;
-  if (!IS_SEA) console.log(`StudioLite running at ${url}${VPS_MODE ? ' (VPS mode)' : ''}`);
+  if (!IS_SEA) console.log(`GDD Room running at ${url}${VPS_MODE ? ' (VPS mode)' : ''}`);
   if (IS_SEA && !VPS_MODE && !process.argv.includes('--no-open')) {
     openAppWindow(`http://127.0.0.1:${PORT}`);
   }

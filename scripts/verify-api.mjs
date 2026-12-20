@@ -82,4 +82,4 @@ if (errors > 0) {
   console.error(`\nVerification failed with ${errors} error(s).`);
   process.exit(1);
 }
-console.log('\nAll StudioLite contract checks passed.');
+console.log('\nAll GDD Room contract checks passed.');

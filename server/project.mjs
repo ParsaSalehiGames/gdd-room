@@ -1,12 +1,20 @@
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { APP_ROOT } from './env.mjs';
+import { DATA_DIR } from './env.mjs';
 
 const execFileAsync = promisify(execFile);
-const PROJECTS_FILE = path.join(APP_ROOT, 'studio.projects.json');
+const PROJECTS_FILE = path.join(DATA_DIR, 'studio.projects.json');
+
+let registryLock = Promise.resolve();
+function withRegistryLock(fn) {
+  const next = registryLock.then(fn, fn);
+  registryLock = next.catch(() => {});
+  return next;
+}
 
 export const VPS_MODE = process.env.VPS_MODE === 'true';
 export const WORKSPACES_ROOT = process.env.WORKSPACES_ROOT
@@ -35,16 +43,34 @@ function resolveWorkspaceTarget(rawFolderPath, fallbackName) {
   return path.resolve(trimmed);
 }
 
-export function canUserAccessProject(project, user, vpsMode = VPS_MODE) {
-  if (!project) return false;
-  if (!user) return !vpsMode;
-  if (!project.ownerId) return true; // legacy local projects
-  if (project.ownerId === user.id) return true;
-  if (project.visibility === 'team') return true;
-  if (Array.isArray(project.members) && project.members.some((m) => m.userId === user.id)) {
-    return true;
+export function getUserProjectRole(project, user, vpsMode = VPS_MODE) {
+  if (!project) return 'none';
+  if (!vpsMode) return 'owner';
+  if (!user) return 'none';
+  if (user.role === 'admin') return 'owner';
+  if (!project.ownerId) return 'owner'; // legacy local projects
+  if (project.ownerId === user.id) return 'owner';
+  if (Array.isArray(project.members)) {
+    const member = project.members.find((m) => m.userId === user.id);
+    if (member) {
+      return ['owner', 'editor', 'viewer'].includes(member.role) ? member.role : 'editor';
+    }
   }
-  return false;
+  if (project.visibility === 'team') return 'editor';
+  return 'none';
+}
+
+export function canUserAccessProject(project, user, vpsMode = VPS_MODE) {
+  return getUserProjectRole(project, user, vpsMode) !== 'none';
+}
+
+export function canUserWriteProject(project, user, vpsMode = VPS_MODE) {
+  const role = getUserProjectRole(project, user, vpsMode);
+  return role === 'owner' || role === 'editor';
+}
+
+export function canUserManageProject(project, user, vpsMode = VPS_MODE) {
+  return getUserProjectRole(project, user, vpsMode) === 'owner';
 }
 
 const IGNORED_DIRS = new Set([
@@ -91,6 +117,46 @@ export function resolveSafePath(rootPath, relPath) {
   if (resolved !== normalizedRoot && !resolved.startsWith(rootWithSep)) {
     throw new Error('Path escapes project directory');
   }
+
+  // Symlink escape protection: verify the real filesystem target stays inside realRoot
+  if (fsSync.existsSync(normalizedRoot)) {
+    const realRoot = fsSync.realpathSync(normalizedRoot);
+    const realRootWithSep = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+
+    // Walk up from resolved to find the deepest existing entry (including dangling symlinks via lstatSync)
+    let probe = resolved;
+    while (probe !== normalizedRoot) {
+      let lstat = null;
+      try {
+        lstat = fsSync.lstatSync(probe);
+      } catch {
+        // does not exist yet; check parent
+      }
+      if (lstat) {
+        if (lstat.isSymbolicLink()) {
+          let realTarget;
+          try {
+            realTarget = fsSync.realpathSync(probe);
+          } catch {
+            throw new Error('Dangling symlink is not allowed inside project directory');
+          }
+          if (realTarget !== realRoot && !realTarget.startsWith(realRootWithSep)) {
+            throw new Error('Path escapes project directory via symlink');
+          }
+        } else {
+          const realProbe = fsSync.realpathSync(probe);
+          if (realProbe !== realRoot && !realProbe.startsWith(realRootWithSep)) {
+            throw new Error('Path escapes project directory via symlink');
+          }
+        }
+        break;
+      }
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+  }
+
   return resolved;
 }
 
@@ -553,30 +619,32 @@ export async function registerExistingProject({ folderPath, name, visibility, ow
     throw new Error(`Folder does not exist: ${resolved}`);
   }
 
-  const registry = await readProjectsRegistry();
-  const existing = registry.find((p) => p.folderPath.toLowerCase() === resolved.toLowerCase());
-  if (existing) {
-    return getProjectDetails(existing);
-  }
+  return withRegistryLock(async () => {
+    const registry = await readProjectsRegistry();
+    const existing = registry.find((p) => p.folderPath.toLowerCase() === resolved.toLowerCase());
+    if (existing) {
+      return getProjectDetails(existing);
+    }
 
-  const engine = await detectEngine(resolved);
-  const entry = {
-    id: crypto.randomBytes(6).toString('hex'),
-    name: (name && name.trim()) || path.basename(resolved),
-    folderPath: resolved,
-    engine,
-    visibility: visibility === 'team' ? 'team' : 'personal',
-    ownerId: owner?.id || '',
-    members: owner
-      ? [{ userId: owner.id, username: owner.username, role: 'owner' }]
-      : [],
-    createdAt: new Date().toISOString(),
-  };
+    const engine = await detectEngine(resolved);
+    const entry = {
+      id: crypto.randomBytes(6).toString('hex'),
+      name: (name && name.trim()) || path.basename(resolved),
+      folderPath: resolved,
+      engine,
+      visibility: visibility === 'team' ? 'team' : 'personal',
+      ownerId: owner?.id || '',
+      members: owner
+        ? [{ userId: owner.id, username: owner.username, role: 'owner' }]
+        : [],
+      createdAt: new Date().toISOString(),
+    };
 
-  registry.unshift(entry);
-  await writeProjectsRegistry(registry);
-  await ensureStudioliteGitignore(resolved);
-  return getProjectDetails(entry);
+    registry.unshift(entry);
+    await writeProjectsRegistry(registry);
+    await ensureStudioliteGitignore(resolved);
+    return getProjectDetails(entry);
+  });
 }
 
 export async function createNewProject({ name, folderPath, engine, pitch, visibility, owner }) {
@@ -671,50 +739,58 @@ export async function updateProjectVisibility(id, visibility) {
   if (visibility !== 'personal' && visibility !== 'team') {
     throw new Error('visibility must be "personal" or "team"');
   }
-  const registry = await readProjectsRegistry();
-  const project = registry.find((p) => p.id === id);
-  if (!project) throw new Error('Project not found');
-  project.visibility = visibility;
-  await writeProjectsRegistry(registry);
-  return getProjectDetails(project);
+  return withRegistryLock(async () => {
+    const registry = await readProjectsRegistry();
+    const project = registry.find((p) => p.id === id);
+    if (!project) throw new Error('Project not found');
+    project.visibility = visibility;
+    await writeProjectsRegistry(registry);
+    return getProjectDetails(project);
+  });
 }
 
 export async function addProjectMember(id, { userId, username, role }) {
   const validRole = ['owner', 'editor', 'viewer'].includes(role) ? role : 'editor';
-  const registry = await readProjectsRegistry();
-  const project = registry.find((p) => p.id === id);
-  if (!project) throw new Error('Project not found');
-  if (!Array.isArray(project.members)) project.members = [];
-  const existing = project.members.find((m) => m.userId === userId);
-  if (existing) {
-    existing.role = validRole;
-    existing.username = username;
-  } else {
-    project.members.push({ userId, username, role: validRole });
-  }
-  await writeProjectsRegistry(registry);
-  return getProjectDetails(project);
+  return withRegistryLock(async () => {
+    const registry = await readProjectsRegistry();
+    const project = registry.find((p) => p.id === id);
+    if (!project) throw new Error('Project not found');
+    if (!Array.isArray(project.members)) project.members = [];
+    const existing = project.members.find((m) => m.userId === userId);
+    if (existing) {
+      existing.role = validRole;
+      existing.username = username;
+    } else {
+      project.members.push({ userId, username, role: validRole });
+    }
+    await writeProjectsRegistry(registry);
+    return getProjectDetails(project);
+  });
 }
 
 export async function removeProjectMember(id, userId) {
-  const registry = await readProjectsRegistry();
-  const project = registry.find((p) => p.id === id);
-  if (!project) throw new Error('Project not found');
-  if (project.ownerId && project.ownerId === userId) {
-    throw new Error('Cannot remove project owner');
-  }
-  project.members = (Array.isArray(project.members) ? project.members : []).filter(
-    (m) => m.userId !== userId
-  );
-  await writeProjectsRegistry(registry);
-  return getProjectDetails(project);
+  return withRegistryLock(async () => {
+    const registry = await readProjectsRegistry();
+    const project = registry.find((p) => p.id === id);
+    if (!project) throw new Error('Project not found');
+    if (project.ownerId && project.ownerId === userId) {
+      throw new Error('Cannot remove project owner');
+    }
+    project.members = (Array.isArray(project.members) ? project.members : []).filter(
+      (m) => m.userId !== userId
+    );
+    await writeProjectsRegistry(registry);
+    return getProjectDetails(project);
+  });
 }
 
 export async function removeProject(id) {
-  const registry = await readProjectsRegistry();
-  const next = registry.filter((p) => p.id !== id);
-  await writeProjectsRegistry(next);
-  return { removed: registry.length !== next.length };
+  return withRegistryLock(async () => {
+    const registry = await readProjectsRegistry();
+    const next = registry.filter((p) => p.id !== id);
+    await writeProjectsRegistry(next);
+    return { removed: registry.length !== next.length };
+  });
 }
 
 export async function getFileTree(rootPath, depth = 0, maxDepth = 4) {
@@ -745,16 +821,38 @@ export async function getFileTree(rootPath, depth = 0, maxDepth = 4) {
   return nodes;
 }
 
+export function computeRevision(content) {
+  return crypto.createHash('sha256').update(String(content ?? ''), 'utf8').digest('hex').slice(0, 16);
+}
+
 export async function readProjectFile(rootPath, relPath) {
   const full = resolveSafePath(rootPath, relPath);
   const content = await fs.readFile(full, 'utf8');
-  return { path: relPath, content };
+  return { path: relPath, content, revision: computeRevision(content) };
 }
 
-export async function writeProjectFile(rootPath, relPath, content) {
+export async function writeProjectFile(rootPath, relPath, content, options = {}) {
   const full = resolveSafePath(rootPath, relPath);
+  const baseRevision = typeof options?.baseRevision === 'string' ? options.baseRevision.trim() : '';
+  if (baseRevision) {
+    try {
+      const currentContent = await fs.readFile(full, 'utf8');
+      const currentRevision = computeRevision(currentContent);
+      if (currentRevision !== baseRevision) {
+        const err = new Error('File was modified on disk since you opened it (revision conflict)');
+        err.code = 'CONFLICT';
+        err.status = 409;
+        err.currentRevision = currentRevision;
+        err.currentContent = currentContent;
+        throw err;
+      }
+    } catch (err) {
+      if (err.code === 'CONFLICT') throw err;
+      if (err.code !== 'ENOENT') throw err;
+    }
+  }
   await atomicWriteFile(full, content, 'utf8');
-  return { path: relPath, saved: true };
+  return { path: relPath, saved: true, revision: computeRevision(content) };
 }
 
 const DEFAULT_BALANCE = {

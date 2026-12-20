@@ -1,6 +1,8 @@
-# StudioLite VPS Deployment Guide (راهنمای نصب روی سرور لینوکس)
+# GDD Room VPS Deployment Guide (راهنمای نصب روی سرور لینوکس)
 
-Deploy StudioLite on an Ubuntu 22.04 / 24.04 VPS with Docker, automatic HTTPS via Caddy, multi-user authentication (`VPS_MODE=true`), and daily backups.
+Deploy GDD Room on an Ubuntu 22.04 / 24.04 VPS with Docker, automatic HTTPS via Caddy, multi-user authentication (`VPS_MODE=true`), RBAC, and daily backups.
+
+> **Security note:** Set `ALLOW_PUBLIC_REGISTRATION=false` in your environment after creating the first admin account so only studio admins can provision new team accounts.
 
 ---
 

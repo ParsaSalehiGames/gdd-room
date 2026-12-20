@@ -27,6 +27,11 @@ import type {
   TrashedAsset,
 } from './types';
 
+export interface ApiError extends Error {
+  status?: number;
+  data?: Record<string, unknown>;
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
@@ -34,7 +39,10 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    const err: ApiError = new Error(data.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
   }
   return data as T;
 }
@@ -95,13 +103,15 @@ export const api = {
   getProjectSummary: (id: string) => request<ProjectSummary>(`/api/projects/${id}/summary`),
   getFileTree: (id: string) => request<FileNode[]>(`/api/projects/${id}/tree`),
   readFile: (id: string, filePath: string) =>
-    request<{ path: string; content: string }>(
+    request<{ path: string; content: string; revision?: string }>(
       `/api/projects/${id}/file?path=${encodeURIComponent(filePath)}`
     ),
-  writeFile: (id: string, filePath: string, content: string) =>
-    request<{ path: string; saved: boolean }>(`/api/projects/${id}/file`, {
+  writeFile: (id: string, filePath: string, content: string, baseRevision?: string) =>
+    request<{ path: string; saved: boolean; revision?: string }>(`/api/projects/${id}/file`, {
       method: 'PUT',
-      body: JSON.stringify({ path: filePath, content }),
+      body: JSON.stringify(
+        baseRevision ? { path: filePath, content, baseRevision } : { path: filePath, content }
+      ),
     }),
 
   getTasks: (id: string) => request<TaskBoard>(`/api/projects/${id}/tasks`),
@@ -159,8 +169,11 @@ export const api = {
 
   listSnapshots: (id: string) => request<FileSnapshot[]>(`/api/projects/${id}/snapshots`),
 
-  applyAiEdit: (id: string, payload: { path: string; content: string; label?: string }) =>
-    request<{ path: string; saved: boolean; snapshot: FileSnapshot }>(
+  applyAiEdit: (
+    id: string,
+    payload: { path: string; content: string; label?: string; baseRevision?: string }
+  ) =>
+    request<{ path: string; saved: boolean; revision?: string; snapshot: FileSnapshot }>(
       `/api/projects/${id}/ai/apply-edit`,
       { method: 'POST', body: JSON.stringify(payload) }
     ),

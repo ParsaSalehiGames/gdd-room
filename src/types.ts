@@ -128,6 +128,7 @@ export interface AuthState {
   required: boolean;
   user: AuthUser | null;
   hasUsers: boolean;
+  registrationOpen?: boolean;
 }
 
 export interface GitActionResult {

@@ -11,6 +11,7 @@ interface Props {
 }
 
 export function AuthModal({ auth, blocking, onAuthenticated, onClose }: Props) {
+  const canRegister = auth.registrationOpen !== false || !auth.hasUsers;
   const [mode, setMode] = useState<'login' | 'register'>(!auth.hasUsers ? 'register' : 'login');
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -86,30 +87,32 @@ export function AuthModal({ auth, blocking, onAuthenticated, onClose }: Props) {
           </div>
         )}
 
-        <div style={{ display: 'flex', gap: 6 }}>
-          <button
-            type="button"
-            className={`btn sm ${mode === 'login' ? 'primary' : ''}`}
-            style={{ flex: 1 }}
-            onClick={() => {
-              setMode('login');
-              setError('');
-            }}
-          >
-            <LogIn size={13} /> Sign In
-          </button>
-          <button
-            type="button"
-            className={`btn sm ${mode === 'register' ? 'primary' : ''}`}
-            style={{ flex: 1 }}
-            onClick={() => {
-              setMode('register');
-              setError('');
-            }}
-          >
-            <UserPlus size={13} /> Register
-          </button>
-        </div>
+        {canRegister && (
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className={`btn sm ${mode === 'login' ? 'primary' : ''}`}
+              style={{ flex: 1 }}
+              onClick={() => {
+                setMode('login');
+                setError('');
+              }}
+            >
+              <LogIn size={13} /> Sign In
+            </button>
+            <button
+              type="button"
+              className={`btn sm ${mode === 'register' ? 'primary' : ''}`}
+              style={{ flex: 1 }}
+              onClick={() => {
+                setMode('register');
+                setError('');
+              }}
+            >
+              <UserPlus size={13} /> Register
+            </button>
+          </div>
+        )}
 
         {error && <div className="error-banner">{error}</div>}
 
@@ -144,10 +147,11 @@ export function AuthModal({ auth, blocking, onAuthenticated, onClose }: Props) {
           <input
             className="input"
             type="password"
-            placeholder={mode === 'register' ? 'Choose a strong password' : 'Enter password'}
+            placeholder={mode === 'register' ? 'At least 8 characters' : 'Enter password'}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+            minLength={mode === 'register' ? 8 : undefined}
             required
           />
         </div>

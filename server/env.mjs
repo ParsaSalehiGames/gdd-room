@@ -29,7 +29,8 @@ function resolveAppRoot() {
 }
 
 export const APP_ROOT = resolveAppRoot();
-const ENV_PATH = path.join(APP_ROOT, '.env');
+export const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : APP_ROOT;
+const ENV_PATH = path.join(DATA_DIR, '.env');
 
 const MANAGED_KEYS = [
   'GEMINI_API_KEY',

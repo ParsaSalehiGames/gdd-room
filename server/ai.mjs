@@ -113,7 +113,7 @@ export async function testProviderKey(provider) {
 
 function buildSystemPrompt(projectName, engine, contextFiles, rolePrompt) {
   const parts = [
-    `You are StudioLite AI Assistant helping a game developer work on "${projectName}" (${engine}).`,
+    `You are GDD Room AI Assistant helping a game developer work on "${projectName}" (${engine}).`,
     'Be concrete, direct, and concise.',
   ];
 
@@ -340,7 +340,7 @@ export async function runAiChat({
         'Content-Type': 'application/json',
         Authorization: `Bearer ${key}`,
         'HTTP-Referer': 'https://studiolite.local',
-        'X-Title': 'StudioLite',
+        'X-Title': 'GDD Room',
       },
       body: JSON.stringify({
         model: chosenModel,

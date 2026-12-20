@@ -8,7 +8,7 @@
     "dev:client": "vite",
     "dev": "node server/dev.mjs",
     "build": "tsc --noEmit && vite build",
-    "verify": "node scripts/verify-api.mjs && node scripts/test-core.mjs && npm run build",
+    "verify": "node scripts/verify-api.mjs && node scripts/test-core.mjs && node scripts/test-security.mjs && npm run build",
     "build:exe": "node scripts/build-exe.mjs",
     "build:desktop": "npm run build && dotnet publish desktop/GDDRoom.csproj -c Release -o GDDRoomDesktop",
     "start": "node server/index.mjs"

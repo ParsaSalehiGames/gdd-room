@@ -1,12 +1,32 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { APP_ROOT, ensureSessionSecret } from './env.mjs';
+import { DATA_DIR, ensureSessionSecret } from './env.mjs';
+import { atomicWriteFile } from './project.mjs';
 
-const USERS_FILE = path.join(APP_ROOT, 'studio.users.json');
+const USERS_FILE = path.join(DATA_DIR, 'studio.users.json');
 export const SESSION_COOKIE_NAME = 'studiolite_sid';
+export const MIN_PASSWORD_LENGTH = 8;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const SESSION_TTL_SEC = Math.floor(SESSION_TTL_MS / 1000);
+
+let usersWriteLock = Promise.resolve();
+function withUsersLock(fn) {
+  const next = usersWriteLock.then(fn, fn);
+  usersWriteLock = next.catch(() => {});
+  return next;
+}
+
+export function isPublicRegistrationAllowed() {
+  const raw = String(process.env.ALLOW_PUBLIC_REGISTRATION ?? 'true').trim().toLowerCase();
+  return raw !== 'false' && raw !== '0' && raw !== 'no';
+}
+
+export async function isRegistrationOpen(user = null) {
+  if (!(await hasAnyUsers())) return true; // First account always allowed to bootstrap admin
+  if (user?.role === 'admin') return true;
+  return isPublicRegistrationAllowed();
+}
 
 let cachedSecret = null;
 
@@ -27,7 +47,7 @@ export async function readUsers() {
 }
 
 async function writeUsers(users) {
-  await fs.writeFile(USERS_FILE, JSON.stringify(users, null, 2) + '\n', 'utf8');
+  await atomicWriteFile(USERS_FILE, JSON.stringify(users, null, 2) + '\n', 'utf8');
 }
 
 export function toPublicUser(u) {
@@ -85,32 +105,34 @@ export async function registerUser({ username, password, displayName }) {
   if (!/^[a-z0-9._-]{2,32}$/.test(cleanUser)) {
     throw new Error('Username must be 2–32 characters (letters, numbers, ., _, -)');
   }
-  if (cleanPass.length < 4) {
-    throw new Error('Password must be at least 4 characters');
+  if (cleanPass.length < MIN_PASSWORD_LENGTH) {
+    throw new Error(`Password must be at least ${MIN_PASSWORD_LENGTH} characters`);
   }
 
-  const users = await readUsers();
-  if (users.some((u) => String(u.username || '').toLowerCase() === cleanUser)) {
-    throw new Error('Username is already taken');
-  }
+  return withUsersLock(async () => {
+    const users = await readUsers();
+    if (users.some((u) => String(u.username || '').toLowerCase() === cleanUser)) {
+      throw new Error('Username is already taken');
+    }
 
-  const salt = crypto.randomBytes(16).toString('hex');
-  const passwordHash = hashPassword(cleanPass, salt);
-  const role = users.length === 0 ? 'admin' : 'member';
+    const salt = crypto.randomBytes(16).toString('hex');
+    const passwordHash = hashPassword(cleanPass, salt);
+    const role = users.length === 0 ? 'admin' : 'member';
 
-  const entry = {
-    id: crypto.randomBytes(8).toString('hex'),
-    username: cleanUser,
-    displayName: cleanDisplay.slice(0, 64),
-    role,
-    salt,
-    passwordHash,
-    createdAt: new Date().toISOString(),
-  };
+    const entry = {
+      id: crypto.randomBytes(8).toString('hex'),
+      username: cleanUser,
+      displayName: cleanDisplay.slice(0, 64),
+      role,
+      salt,
+      passwordHash,
+      createdAt: new Date().toISOString(),
+    };
 
-  users.push(entry);
-  await writeUsers(users);
-  return toPublicUser(entry);
+    users.push(entry);
+    await writeUsers(users);
+    return toPublicUser(entry);
+  });
 }
 
 export async function authenticateUser({ username, password }) {

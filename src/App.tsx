@@ -238,6 +238,7 @@ export default function App() {
   const [activeFile, setActiveFile] = useState('');
   const [fileContent, setFileContent] = useState('');
   const [savedContent, setSavedContent] = useState('');
+  const [fileRevision, setFileRevision] = useState('');
   const [savingFile, setSavingFile] = useState(false);
   const [savedAt, setSavedAt] = useState('');
 
@@ -392,6 +393,7 @@ export default function App() {
       setActiveFile(res.path);
       setFileContent(res.content);
       setSavedContent(res.content);
+      setFileRevision(res.revision || '');
       setSavedAt('');
       if (jumpToDocs) setView('docs');
     } catch {
@@ -535,6 +537,7 @@ export default function App() {
               const f = await api.readFile(activeProject.id, activeFile);
               setFileContent(f.content);
               setSavedContent(f.content);
+              setFileRevision(f.revision || '');
             }
           }
         }
@@ -612,6 +615,7 @@ export default function App() {
               const f = await api.readFile(pid, activeFile);
               setFileContent(f.content);
               setSavedContent(f.content);
+              setFileRevision(f.revision || '');
             }
             api
               .readFile(pid, 'PROJECT_STATE.md')
@@ -638,6 +642,7 @@ export default function App() {
                 .then((f) => {
                   setFileContent(f.content);
                   setSavedContent(f.content);
+                  setFileRevision(f.revision || '');
                 })
                 .catch(() => {});
             }
@@ -681,8 +686,9 @@ export default function App() {
     const prevContent = savedContent;
     const nextContent = fileContent;
     try {
-      await api.writeFile(pid, relPath, nextContent);
+      const saved = await api.writeFile(pid, relPath, nextContent, fileRevision || undefined);
       setSavedContent(nextContent);
+      setFileRevision(saved.revision || '');
       setSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
       const [nextTree, nextGit] = await Promise.all([
         api.getFileTree(pid),
@@ -697,25 +703,43 @@ export default function App() {
         pushUndo({
           label: `Save ${relPath}`,
           undo: async () => {
-            await api.writeFile(pid, relPath, prevContent);
+            const r = await api.writeFile(pid, relPath, prevContent);
             setFileContent(prevContent);
             setSavedContent(prevContent);
+            setFileRevision(r.revision || '');
             setGit(await api.getGit(pid));
           },
           redo: async () => {
-            await api.writeFile(pid, relPath, nextContent);
+            const r = await api.writeFile(pid, relPath, nextContent);
             setFileContent(nextContent);
             setSavedContent(nextContent);
+            setFileRevision(r.revision || '');
             setGit(await api.getGit(pid));
           },
         });
       }
     } catch (err) {
-      flash((err as Error).message);
+      const apiErr = err as { status?: number; message?: string; data?: { currentRevision?: string; currentContent?: string } };
+      if (apiErr.status === 409 && apiErr.data?.currentRevision) {
+        const reloadLatest = window.confirm(
+          'Conflict detected: this file was modified by another user or external editor.\n\nClick OK to reload the latest version (discarding your unsaved edits), or Cancel to keep your edits and overwrite on next Save.'
+        );
+        if (reloadLatest && typeof apiErr.data.currentContent === 'string') {
+          setFileContent(apiErr.data.currentContent);
+          setSavedContent(apiErr.data.currentContent);
+          setFileRevision(apiErr.data.currentRevision);
+          flash('Reloaded latest version from disk');
+        } else {
+          setFileRevision(apiErr.data.currentRevision);
+          flash('Conflict acknowledged — press Save again to overwrite with your version');
+        }
+      } else {
+        flash((err as Error).message);
+      }
     } finally {
       setSavingFile(false);
     }
-  }, [activeProject, activeFile, fileContent, savedContent, pushUndo]);
+  }, [activeProject, activeFile, fileContent, savedContent, fileRevision, pushUndo]);
 
   const handleCreateFile = async (relPath: string) => {
     if (!activeProject) return;
