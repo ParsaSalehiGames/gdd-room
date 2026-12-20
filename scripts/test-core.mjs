@@ -21,6 +21,7 @@ import {
   restoreTrashedAsset,
   deleteTrashedAssetPermanently,
   writeProjectFile,
+  buildProjectTraceability,
 } from '../server/project.mjs';
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gdd-room-test-'));
@@ -115,6 +116,21 @@ try {
   await deleteTrashedAssetPermanently(dir, t2.id);
   assert.equal((await listTrashedAssets(dir)).length, 0);
   console.log('[OK]   Asset Trash soft-delete/restore/permanent-delete');
+
+  // 8. Design-to-Production Traceability across GDD, Tasks, Ideas, Balance
+  await writeProjectFile(dir, 'GDD.md', '# GDD\n\n## Lighting\nThe #lantern attracts enemies near [[Flood Gate]].\n');
+  await writeProjectFile(dir, 'TASK_BOARD.md', '# Task Board\n\n## Todo\n- [ ] Tune #lantern radius\n\n## Done\n- [x] Model #lantern mesh\n');
+  await writeProjectFile(dir, 'IDEAS.md', '# Idea Vault\n\n## [Mechanic] Oil Refill\n> 2026-12-20\nRefill #lantern oil in safehouse.\n');
+  const trace = await buildProjectTraceability(dir);
+  const lantern = trace.concepts.find((c) => c.id === 'lantern');
+  assert.ok(lantern, 'Traceability detects #lantern');
+  assert.equal(lantern.gdd.length, 1);
+  assert.equal(lantern.ideas.length, 1);
+  assert.equal(lantern.tasks.open.length, 1);
+  assert.equal(lantern.tasks.done.length, 1);
+  assert.equal(lantern.moduleCount, 3);
+  assert.ok(trace.concepts.some((c) => c.id === 'flood-gate'), 'Traceability detects [[Flood Gate]] wikilink');
+  console.log('[OK]   Design-to-Production Traceability cross-module index');
 
   console.log('\nAll core safety regression tests passed.');
 } finally {

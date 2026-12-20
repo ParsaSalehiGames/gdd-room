@@ -1,5 +1,5 @@
-import React, { useRef, useState } from 'react';
-import { GitFork, Plus, Trash2, Play, Download, X, FileSpreadsheet, Globe } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { GitFork, Plus, Trash2, Play, Download, X, FileSpreadsheet, Globe, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import type { DialogueData, DialogueGraph, DialogueNode } from '../types';
 
 interface Props {
@@ -19,6 +19,61 @@ export function DialogueEditor({ data, onSave }: Props) {
 
   const activeGraph = data.graphs.find((g) => g.id === activeGraphId) || data.graphs[0];
   const selectedNode = activeGraph?.nodes.find((n) => n.id === selectedNodeId) || null;
+
+  const validation = useMemo(() => {
+    const unreachableNodeIds = new Set<string>();
+    const brokenLinkNodeIds = new Set<string>();
+    const issues: { nodeId: string; message: string }[] = [];
+
+    if (!activeGraph || activeGraph.nodes.length === 0) {
+      return { unreachableNodeIds, brokenLinkNodeIds, issues };
+    }
+
+    const nodeMap = new Map(activeGraph.nodes.map((n) => [n.id, n]));
+    const startId = nodeMap.has(activeGraph.startNodeId)
+      ? activeGraph.startNodeId
+      : activeGraph.nodes[0]?.id;
+
+    if (activeGraph.startNodeId && !nodeMap.has(activeGraph.startNodeId)) {
+      issues.push({ nodeId: activeGraph.nodes[0].id, message: `Missing start node "${activeGraph.startNodeId}"` });
+    }
+
+    // BFS reachability from startId
+    const visited = new Set<string>();
+    if (startId) {
+      const queue = [startId];
+      visited.add(startId);
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        const node = nodeMap.get(cur);
+        if (!node) continue;
+        for (const ch of node.choices || []) {
+          if (ch.nextNodeId && nodeMap.has(ch.nextNodeId) && !visited.has(ch.nextNodeId)) {
+            visited.add(ch.nextNodeId);
+            queue.push(ch.nextNodeId);
+          }
+        }
+      }
+    }
+
+    for (const node of activeGraph.nodes) {
+      if (!visited.has(node.id)) {
+        unreachableNodeIds.add(node.id);
+        issues.push({ nodeId: node.id, message: `Unreachable node: ${node.speaker || node.id}` });
+      }
+      for (const ch of node.choices || []) {
+        if (!ch.nextNodeId || !nodeMap.has(ch.nextNodeId)) {
+          brokenLinkNodeIds.add(node.id);
+          issues.push({
+            nodeId: node.id,
+            message: `Unlinked choice "${ch.label || 'Choice'}" in ${node.speaker || node.id}`,
+          });
+        }
+      }
+    }
+
+    return { unreachableNodeIds, brokenLinkNodeIds, issues };
+  }, [activeGraph]);
 
   const updateGraph = async (updater: (g: DialogueGraph) => DialogueGraph) => {
     if (!activeGraph) return;
@@ -262,6 +317,23 @@ render();
           </span>
           Dialogue & Quest Graph
           <span className="badge">DIALOGUE.json</span>
+          {validation.issues.length === 0 ? (
+            <span className="badge green" title="All nodes are reachable and all choice links are valid">
+              <CheckCircle2 size={11} /> Graph Valid
+            </span>
+          ) : (
+            <button
+              type="button"
+              className="badge amber"
+              style={{ cursor: 'pointer', border: 'none' }}
+              title={validation.issues.map((i) => `• ${i.message}`).join('\n')}
+              onClick={() => {
+                if (validation.issues[0]?.nodeId) setSelectedNodeId(validation.issues[0].nodeId);
+              }}
+            >
+              <AlertTriangle size={11} /> {validation.issues.length} issue{validation.issues.length > 1 ? 's' : ''}
+            </button>
+          )}
         </h2>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -385,6 +457,15 @@ render();
             {activeGraph?.nodes.map((node) => {
               const isSelected = selectedNodeId === node.id;
               const isStart = activeGraph.startNodeId === node.id;
+              const isUnreachable = validation.unreachableNodeIds.has(node.id);
+              const hasBrokenLink = validation.brokenLinkNodeIds.has(node.id);
+              const borderColor = isSelected
+                ? 'var(--accent)'
+                : hasBrokenLink
+                ? 'var(--red)'
+                : isUnreachable
+                ? 'var(--amber)'
+                : 'var(--border-strong)';
               return (
                 <div
                   key={node.id}
@@ -404,7 +485,7 @@ render();
                     top: node.y,
                     width: 240,
                     background: 'var(--bg-elevated)',
-                    border: `1.5px solid ${isSelected ? 'var(--accent)' : 'var(--border-strong)'}`,
+                    border: `1.5px solid ${borderColor}`,
                     borderRadius: 12,
                     padding: 12,
                     cursor: 'grab',
@@ -412,10 +493,12 @@ render();
                     boxShadow: isSelected ? '0 0 0 3px var(--accent-soft)' : 'none',
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 4 }}>
                     <strong style={{ fontSize: 12.5 }}>{node.speaker}</strong>
-                    <div style={{ display: 'flex', gap: 4 }}>
+                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                       {isStart && <span className="badge green" style={{ fontSize: 10 }}>START</span>}
+                      {isUnreachable && <span className="badge amber" style={{ fontSize: 9.5 }}>UNREACHABLE</span>}
+                      {hasBrokenLink && <span className="badge red" style={{ fontSize: 9.5 }}>UNLINKED</span>}
                       {node.tag && !isStart && <span className="badge accent" style={{ fontSize: 10 }}>{node.tag}</span>}
                     </div>
                   </div>

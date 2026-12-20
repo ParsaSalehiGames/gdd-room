@@ -59,7 +59,11 @@ interface Props {
 
 const DEFAULT_QUICK_DOCS = ['PROJECT_STATE.md', 'GDD.md', 'TASK_BOARD.md', 'IDEAS.md'];
 
-const GDD_TEMPLATE = `# Game Design Document
+const GDD_TEMPLATES: { id: string; label: string; body: string }[] = [
+  {
+    id: 'core-gdd',
+    label: 'Core GDD',
+    body: `# Game Design Document
 
 ## 1. High Concept
 Write a 2-sentence pitch describing the core fantasy and hook.
@@ -70,14 +74,53 @@ Write a 2-sentence pitch describing the core fantasy and hook.
 3. Reward / Progression
 
 ## 3. Mechanics & Systems
-- **Movement / Controls:** 
-- **Primary Mechanic:** 
+- **Movement / Controls:** #movement
+- **Primary Mechanic:** #core-loop
 - **Win / Lose Condition:** 
 
 ## 4. Art & Audio Direction
 - **Visual Style:** 
 - **SFX & Atmosphere:** 
-`;
+`,
+  },
+  {
+    id: 'mechanic-spec',
+    label: 'Mechanic Spec',
+    body: `## Mechanic Spec: [[Mechanic Name]] (#mechanic-tag)
+
+- **Player Goal:** What problem or fantasy does this mechanic serve?
+- **Input & Feel:** Controls, latency, anticipation, feedback.
+- **Rules & Edge Cases:** Cooldowns, resource cost, failure states.
+- **Balance Parameters:** Link to rows in \`BALANCE.json\`.
+- **Audio & VFX Cues:** Footsteps, impacts, warning cues.
+- **Playtest Success Metric:** How do we know it feels right?
+`,
+  },
+  {
+    id: 'level-doc',
+    label: 'Level Design Doc',
+    body: `## Level Design: [[Level Name]] (#level-tag)
+
+- **Theme & Mood:** Lighting, landmarks, sightlines.
+- **Pacing Beat Chart:** Entry -> Escalation -> Climax -> Extraction/Exit.
+- **Encounters & Hazards:** Enemies, traps, stealth routes.
+- **Rewards & Secrets:** Key items, lore notes, shortcuts.
+- **Required Assets & SFX:** Meshes, ambient loops, triggers.
+`,
+  },
+  {
+    id: 'enemy-sheet',
+    label: 'Enemy / Boss Sheet',
+    body: `## Enemy / Boss Sheet: [[Enemy Name]] (#enemy-tag)
+
+- **Role in Combat / Stealth:** Patrol, stalker, ranged, boss.
+- **Senses & Detection:** Sight cone, hearing radius, alert states.
+- **Behavior States:** Idle -> Investigate -> Chase -> Attack -> Cooldown.
+- **Counterplay & Weaknesses:** How the player outsmarts or defeats it.
+- **Audio Tells:** Distinct vocalization & footstep cues.
+`,
+  },
+];
 
 function collectMarkdownFiles(nodes: FileNode[], prefix = ''): string[] {
   const out: string[] = [];
@@ -180,6 +223,38 @@ export function GddWorkspace({
 
   const isNearlyEmpty = isMarkdown && content.trim().split(/\r?\n/).length <= 2;
 
+  const docHealth = useMemo(() => {
+    if (!isMarkdown || !content.trim()) return { warnings: [] as string[] };
+    const warnings: string[] = [];
+    const lines = content.split(/\r?\n/);
+    let tbdCount = 0;
+    for (let i = 0; i < lines.length; i += 1) {
+      const cur = lines[i].trim();
+      if (/\b(TBD|TODO|FIXME)\b/i.test(cur)) tbdCount += 1;
+      if (/^#{1,4}\s+/.test(cur)) {
+        // Check if next non-empty line is another heading or EOF
+        let j = i + 1;
+        while (j < lines.length && lines[j].trim() === '') j += 1;
+        if (j >= lines.length || /^#{1,4}\s+/.test(lines[j].trim())) {
+          warnings.push(`Empty section: ${cur.replace(/^#+\s+/, '')}`);
+        }
+      }
+    }
+    if (tbdCount > 0) warnings.unshift(`${tbdCount} TBD/TODO placeholder${tbdCount > 1 ? 's' : ''}`);
+    return { warnings };
+  }, [isMarkdown, content]);
+
+  const applyTemplate = (templateId: string) => {
+    const tpl = GDD_TEMPLATES.find((t) => t.id === templateId);
+    if (!tpl) return;
+    if (isNearlyEmpty) {
+      onChange(tpl.body);
+    } else {
+      const sep = content.endsWith('\n') ? '\n' : '\n\n';
+      onChange(`${content}${sep}${tpl.body}`);
+    }
+  };
+
   return (
     <div className="editor-shell">
       <div className="editor-toolbar">
@@ -227,14 +302,39 @@ export function GddWorkspace({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          {isNearlyEmpty && (
-            <button
-              className="btn sm"
-              onClick={() => onChange(GDD_TEMPLATE)}
-              title="Insert starter Game Design Document sections"
+          {isMarkdown && content.trim().length > 0 && (
+            <span
+              className={`badge ${docHealth.warnings.length === 0 ? 'green' : 'amber'}`}
+              title={
+                docHealth.warnings.length === 0
+                  ? 'No empty headings or TBD placeholders'
+                  : docHealth.warnings.join('\n')
+              }
+              style={{ fontSize: 11 }}
             >
-              <Sparkles size={13} /> Insert GDD Template
-            </button>
+              {docHealth.warnings.length === 0
+                ? 'Doc Complete'
+                : `${docHealth.warnings.length} incomplete`}
+            </span>
+          )}
+
+          {isMarkdown && (
+            <select
+              className="select"
+              style={{ width: 138, padding: '4px 8px', fontSize: 12 }}
+              value=""
+              title="Insert a specialized Game Design Document template"
+              onChange={(e) => {
+                if (e.target.value) applyTemplate(e.target.value);
+              }}
+            >
+              <option value="">+ Template...</option>
+              {GDD_TEMPLATES.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
           )}
 
           {isMarkdown && (

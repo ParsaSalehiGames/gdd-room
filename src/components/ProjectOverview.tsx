@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   FileText,
   Kanban,
@@ -15,9 +15,18 @@ import {
   Stethoscope,
   CheckCircle2,
   AlertCircle,
+  Link2,
 } from 'lucide-react';
 import { api } from '../api';
-import type { ConceptArtAsset, GitSummary, IdeaItem, ProjectMeta, ProjectSummary, TaskBoard } from '../types';
+import type {
+  ConceptArtAsset,
+  GitSummary,
+  IdeaItem,
+  ProjectMeta,
+  ProjectSummary,
+  TaskBoard,
+  TraceabilityReport,
+} from '../types';
 
 interface Props {
   project: ProjectSummary;
@@ -27,7 +36,9 @@ interface Props {
   ideas: IdeaItem[];
   assets: ConceptArtAsset[];
   git: GitSummary;
-  onNavigate: (view: 'docs' | 'kanban' | 'ideas' | 'art' | 'git' | 'ai') => void;
+  onNavigate: (
+    view: 'docs' | 'kanban' | 'ideas' | 'art' | 'git' | 'ai' | 'balance' | 'board' | 'playtest' | 'devlog'
+  ) => void;
   onQuickGit: (op: 'pull' | 'push') => void;
   onCoverUploaded: (relPath: string) => Promise<void>;
   onNotify?: (msg: string) => void;
@@ -47,6 +58,24 @@ export function ProjectOverview({
   onNotify,
 }: Props) {
   const [dragOver, setDragOver] = useState(false);
+  const [trace, setTrace] = useState<TraceabilityReport | null>(null);
+  const [traceFilter, setTraceFilter] = useState('');
+  const [expandedConceptId, setExpandedConceptId] = useState<string>('');
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getTraceability(project.id)
+      .then((res) => {
+        if (active) setTrace(res);
+      })
+      .catch(() => {
+        if (active) setTrace(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [project.id, board, ideas, projectStateSnippet]);
 
   const launch = async (target: 'explorer' | 'vscode' | 'engine') => {
     try {
@@ -404,6 +433,151 @@ export function ProjectOverview({
               </div>
             ))}
           </div>
+        </div>
+
+        {/* Design-to-Production Traceability Matrix */}
+        <div className="bento-card" style={{ gridColumn: '1 / -1' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', marginBottom: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span className="icon-box accent"><Link2 size={14} /></span>
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 13.5 }}>Design-to-Production Traceability</div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                  Tag any mechanic with <code>#tag</code> or <code>[[Concept]]</code> across GDD, Ideas, Tasks, Balance, Level Board &amp; Playtest.
+                </div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {trace && (
+                <span className="badge accent">
+                  {trace.summary.linkedAcrossModules} linked / {trace.summary.totalConcepts} concepts
+                </span>
+              )}
+              <input
+                className="input"
+                style={{ width: 170, padding: '4px 8px', fontSize: 12 }}
+                placeholder="Filter #mechanic..."
+                value={traceFilter}
+                onChange={(e) => setTraceFilter(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {!trace || trace.concepts.length === 0 ? (
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)', padding: '8px 2px' }}>
+              No cross-module tags detected yet. Add <code>#lantern</code> or <code>[[Stealth Loop]]</code> in <strong>GDD.md</strong>, <strong>TASK_BOARD.md</strong>, or <strong>IDEAS.md</strong> to trace features end-to-end.
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {trace.concepts
+                .filter((c) => !traceFilter.trim() || c.label.toLowerCase().includes(traceFilter.trim().toLowerCase()))
+                .slice(0, 12)
+                .map((c) => {
+                  const isOpen = expandedConceptId === c.id;
+                  return (
+                    <div
+                      key={c.id}
+                      style={{
+                        border: '1px solid var(--border-subtle)',
+                        borderRadius: 8,
+                        padding: '8px 10px',
+                        background: 'var(--bg-surface)',
+                      }}
+                    >
+                      <div
+                        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', cursor: 'pointer' }}
+                        onClick={() => setExpandedConceptId(isOpen ? '' : c.id)}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <span style={{ fontWeight: 700, fontSize: 13 }}>#{c.label}</span>
+                          <span className={`badge ${c.moduleCount >= 2 ? 'green' : ''}`} style={{ fontSize: 10.5 }}>
+                            {c.moduleCount} modules · {c.totalRefs} refs
+                          </span>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                          {c.gdd.length > 0 && (
+                            <button className="btn ghost sm" style={{ fontSize: 11, padding: '1px 6px' }} onClick={(e) => { e.stopPropagation(); onNavigate('docs'); }}>
+                              GDD ({c.gdd.length})
+                            </button>
+                          )}
+                          {c.ideas.length > 0 && (
+                            <button className="btn ghost sm" style={{ fontSize: 11, padding: '1px 6px' }} onClick={(e) => { e.stopPropagation(); onNavigate('ideas'); }}>
+                              Ideas ({c.ideas.length})
+                            </button>
+                          )}
+                          {(c.tasks.open.length > 0 || c.tasks.done.length > 0) && (
+                            <button className="btn ghost sm" style={{ fontSize: 11, padding: '1px 6px' }} onClick={(e) => { e.stopPropagation(); onNavigate('kanban'); }}>
+                              Tasks ({c.tasks.done.length}/{c.tasks.open.length + c.tasks.done.length})
+                            </button>
+                          )}
+                          {c.balance.length > 0 && (
+                            <button className="btn ghost sm" style={{ fontSize: 11, padding: '1px 6px' }} onClick={(e) => { e.stopPropagation(); onNavigate('balance'); }}>
+                              Balance ({c.balance.length})
+                            </button>
+                          )}
+                          {c.board.length > 0 && (
+                            <button className="btn ghost sm" style={{ fontSize: 11, padding: '1px 6px' }} onClick={(e) => { e.stopPropagation(); onNavigate('board'); }}>
+                              Level ({c.board.length})
+                            </button>
+                          )}
+                          {c.bugs.length > 0 && (
+                            <button className="btn ghost sm" style={{ fontSize: 11, padding: '1px 6px', color: 'var(--red)' }} onClick={(e) => { e.stopPropagation(); onNavigate('playtest'); }}>
+                              Bugs ({c.bugs.length})
+                            </button>
+                          )}
+                          {c.devlog.length > 0 && (
+                            <button className="btn ghost sm" style={{ fontSize: 11, padding: '1px 6px' }} onClick={(e) => { e.stopPropagation(); onNavigate('devlog'); }}>
+                              Devlog ({c.devlog.length})
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {isOpen && (
+                        <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--border-subtle)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8, fontSize: 12 }}>
+                          {c.gdd.length > 0 && (
+                            <div>
+                              <div style={{ fontWeight: 600, marginBottom: 3 }}>GDD Sections</div>
+                              {c.gdd.slice(0, 4).map((g) => (
+                                <div key={g.line} style={{ color: 'var(--text-secondary)' }}>• {g.section} (L{g.line})</div>
+                              ))}
+                            </div>
+                          )}
+                          {(c.tasks.open.length > 0 || c.tasks.done.length > 0) && (
+                            <div>
+                              <div style={{ fontWeight: 600, marginBottom: 3 }}>Tasks</div>
+                              {c.tasks.open.slice(0, 4).map((t, i) => (
+                                <div key={`o-${i}`} style={{ color: 'var(--amber)' }}>○ [{t.column}] {t.title}</div>
+                              ))}
+                              {c.tasks.done.slice(0, 3).map((t, i) => (
+                                <div key={`d-${i}`} style={{ color: 'var(--green)' }}>✓ {t.title}</div>
+                              ))}
+                            </div>
+                          )}
+                          {c.bugs.length > 0 && (
+                            <div>
+                              <div style={{ fontWeight: 600, marginBottom: 3 }}>Playtest Bugs</div>
+                              {c.bugs.slice(0, 4).map((b) => (
+                                <div key={b.id} style={{ color: b.status === 'Fixed' ? 'var(--green)' : 'var(--red)' }}>
+                                  • [{b.severity}] {b.title} ({b.status})
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {c.board.length > 0 && (
+                            <div>
+                              <div style={{ fontWeight: 600, marginBottom: 3 }}>Level Board</div>
+                              {c.board.slice(0, 4).map((r) => (
+                                <div key={r.id} style={{ color: 'var(--text-secondary)' }}>• {r.title}</div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+            </div>
+          )}
         </div>
       </div>
     </div>

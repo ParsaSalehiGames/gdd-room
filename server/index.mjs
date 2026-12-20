@@ -80,6 +80,7 @@ import {
   deleteTrashedAssetPermanently,
   getGitSummary,
   runGit,
+  buildProjectTraceability,
 } from './project.mjs';
 import fs from 'node:fs/promises';
 
@@ -407,6 +408,14 @@ app.get('/api/projects/:id/events', requireProject, (req, res) => {
 app.get('/api/projects/:id/summary', requireProject, async (req, res) => {
   try {
     res.json(await getProjectDetails(req.project));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/projects/:id/traceability', requireProject, async (req, res) => {
+  try {
+    res.json(await buildProjectTraceability(req.project.folderPath));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

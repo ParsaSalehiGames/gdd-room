@@ -1449,3 +1449,170 @@ export async function deleteTrashedAssetPermanently(rootPath, trashId) {
   await writeTrashIndex(rootPath, index);
   return { deleted: true, id: trashId };
 }
+
+// Design-to-Production Traceability Engine (local-first cross-module tag & wikilink index)
+const HEX_COLOR_RE = /^[0-9a-f]{3}([0-9a-f]{3})?([0-9a-f]{2})?$/i;
+
+export function extractTraceTags(text) {
+  const raw = String(text || '');
+  const found = new Map();
+
+  const add = (label) => {
+    const clean = String(label || '').trim();
+    if (!clean || clean.length < 2 || clean.length > 48) return;
+    if (HEX_COLOR_RE.test(clean)) return;
+    const id = clean.toLowerCase().replace(/\s+/g, '-');
+    if (!found.has(id)) found.set(id, clean);
+  };
+
+  for (const m of raw.matchAll(/\[\[([^\[\]\r\n]{2,48})\]\]/g)) {
+    add(m[1]);
+  }
+  for (const m of raw.matchAll(/(?:^|[\s([{"'«])#([\p{L}\p{N}_-]{2,40})/gu)) {
+    add(m[1]);
+  }
+
+  return Array.from(found.entries()).map(([id, label]) => ({ id, label }));
+}
+
+export async function buildProjectTraceability(rootPath) {
+  const [gddMd, ideasMd, taskMd, devlogMd, balance, board, playtest] = await Promise.all([
+    readTextIfExists(path.join(rootPath, 'GDD.md')),
+    readTextIfExists(path.join(rootPath, 'IDEAS.md')),
+    readTextIfExists(path.join(rootPath, 'TASK_BOARD.md')),
+    readTextIfExists(path.join(rootPath, 'DEVLOG.md')),
+    readBalanceData(rootPath),
+    readBoardData(rootPath),
+    readPlaytestData(rootPath),
+  ]);
+
+  const map = new Map();
+  const ensure = (id, label) => {
+    if (!map.has(id)) {
+      map.set(id, {
+        id,
+        label,
+        gdd: [],
+        ideas: [],
+        tasks: { open: [], done: [] },
+        balance: [],
+        board: [],
+        bugs: [],
+        devlog: [],
+      });
+    }
+    return map.get(id);
+  };
+
+  if (gddMd) {
+    let section = 'GDD';
+    const lines = gddMd.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const h = line.match(/^#{1,4}\s+(.+)$/);
+      if (h) section = h[1].trim();
+      for (const t of extractTraceTags(line)) {
+        const entry = ensure(t.id, t.label);
+        if (!entry.gdd.some((g) => g.line === i + 1)) {
+          entry.gdd.push({ section, line: i + 1, snippet: line.trim().slice(0, 120) });
+        }
+      }
+    }
+  }
+
+  for (const idea of parseIdeas(ideasMd)) {
+    for (const t of extractTraceTags(`${idea.title || ''}\n${idea.notes || ''}`)) {
+      ensure(t.id, t.label).ideas.push({
+        id: idea.id,
+        title: idea.title,
+        category: idea.category,
+      });
+    }
+  }
+
+  const taskBoard = parseTaskBoard(taskMd);
+  for (const col of taskBoard.columns) {
+    const isDone = /done|complete|finished/i.test(col.name);
+    for (const item of col.items) {
+      for (const t of extractTraceTags(item.title)) {
+        const bucket = ensure(t.id, t.label).tasks;
+        (isDone ? bucket.done : bucket.open).push({ title: item.title, column: col.name });
+      }
+    }
+  }
+
+  for (const table of balance.tables || []) {
+    for (const row of table.rows || []) {
+      const joined = Object.values(row || {}).join(' ');
+      for (const t of extractTraceTags(joined)) {
+        ensure(t.id, t.label).balance.push({
+          table: table.name,
+          rowName: row.Name || row.ID || Object.values(row)[0] || 'Row',
+        });
+      }
+    }
+  }
+
+  for (const item of board.items || []) {
+    for (const t of extractTraceTags(`${item.title || ''}\n${item.text || ''}`)) {
+      ensure(t.id, t.label).board.push({
+        id: item.id,
+        title: item.title || 'Untitled',
+        type: item.type || 'room',
+      });
+    }
+  }
+
+  for (const bug of playtest.bugs || []) {
+    for (const t of extractTraceTags(`${bug.title || ''}\n${bug.notes || ''}`)) {
+      ensure(t.id, t.label).bugs.push({
+        id: bug.id,
+        title: bug.title,
+        severity: bug.severity,
+        status: bug.status,
+      });
+    }
+  }
+
+  for (const entry of parseDevlog(devlogMd)) {
+    for (const t of extractTraceTags(`${entry.title}\n${entry.body}`)) {
+      ensure(t.id, t.label).devlog.push({
+        date: entry.date,
+        tag: entry.tag,
+        title: entry.title,
+      });
+    }
+  }
+
+  const concepts = Array.from(map.values())
+    .map((c) => {
+      const moduleCount = [
+        c.gdd.length > 0,
+        c.ideas.length > 0,
+        c.tasks.open.length + c.tasks.done.length > 0,
+        c.balance.length > 0,
+        c.board.length > 0,
+        c.bugs.length > 0,
+        c.devlog.length > 0,
+      ].filter(Boolean).length;
+      const totalRefs =
+        c.gdd.length +
+        c.ideas.length +
+        c.tasks.open.length +
+        c.tasks.done.length +
+        c.balance.length +
+        c.board.length +
+        c.bugs.length +
+        c.devlog.length;
+      return { ...c, moduleCount, totalRefs };
+    })
+    .sort((a, b) => b.moduleCount - a.moduleCount || b.totalRefs - a.totalRefs || a.id.localeCompare(b.id));
+
+  return {
+    concepts,
+    summary: {
+      totalConcepts: concepts.length,
+      linkedAcrossModules: concepts.filter((c) => c.moduleCount >= 2).length,
+    },
+  };
+}

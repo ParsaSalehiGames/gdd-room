@@ -24,6 +24,7 @@ import type {
   ProjectVisibility,
   SearchMatch,
   TaskBoard,
+  TraceabilityReport,
   TrashedAsset,
 } from './types';
 
@@ -101,6 +102,7 @@ export const api = {
     request<ProjectSummary>(`/api/projects/${id}/members/${userId}`, { method: 'DELETE' }),
 
   getProjectSummary: (id: string) => request<ProjectSummary>(`/api/projects/${id}/summary`),
+  getTraceability: (id: string) => request<TraceabilityReport>(`/api/projects/${id}/traceability`),
   getFileTree: (id: string) => request<FileNode[]>(`/api/projects/${id}/tree`),
   readFile: (id: string, filePath: string) =>
     request<{ path: string; content: string; revision?: string }>(

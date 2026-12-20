@@ -366,4 +366,29 @@ export interface PlaytestData {
   checklist: PlaytestCheckItem[];
 }
 
+export interface TraceabilityConcept {
+  id: string;
+  label: string;
+  moduleCount: number;
+  totalRefs: number;
+  gdd: { section: string; line: number; snippet: string }[];
+  ideas: { id: string; title: string; category: string }[];
+  tasks: {
+    open: { title: string; column: string }[];
+    done: { title: string; column: string }[];
+  };
+  balance: { table: string; rowName: string }[];
+  board: { id: string; title: string; type: string }[];
+  bugs: { id: string; title: string; severity: string; status: string }[];
+  devlog: { date: string; tag: string; title: string }[];
+}
+
+export interface TraceabilityReport {
+  concepts: TraceabilityConcept[];
+  summary: {
+    totalConcepts: number;
+    linkedAcrossModules: number;
+  };
+}
+
 
