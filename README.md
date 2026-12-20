@@ -77,6 +77,28 @@ npm run build:desktop
 
 Output executable: `GDDRoomDesktop/GDDRoom.exe`
 
+## How to Use & Add Games
+
+### 1. Create a New Game Project
+1. On the dashboard (**Your Game Studio**), click **New Game Project**.
+2. Enter a **Game Title** and a **Local Folder Path** (for example `F:\Games\HollowSewer`). GDD Room creates the folder if it does not exist.
+3. Choose an icon, **Engine / Category** (`Godot`, `Unity`, `Unreal`, `Web / JS`, `Tabletop / Board Game`, or `Concept / GDD Only`), visibility (`Personal` or `Team`), and an optional short pitch.
+4. Click **Create Workspace**. Starter files (`PROJECT_STATE.md`, `GDD.md`, `TASK_BOARD.md`, `IDEAS.md`) are generated automatically.
+
+### 2. Add an Existing Game Folder
+1. On the dashboard, click **Open Folder**.
+2. Paste the full path to your game folder (e.g. a Godot, Unity, Unreal, Web/JS, or plain docs directory).
+3. Optionally set a **Display Name**, then click **Open Folder** — GDD Room detects the engine (`project.godot`, `ProjectSettings/ProjectVersion.txt`, `*.uproject`, or `package.json`), adds `.studiolite/` to `.gitignore` if Git is present, and leaves your existing engine files untouched.
+
+> **Note:** Removing a project card on the dashboard only unregisters it from GDD Room. It never deletes your game folder on disk.
+
+### 3. Daily Workflow
+1. **Write & Structure:** Open **Docs** to edit `GDD.md` using built-in templates (`Core GDD`, `Mechanic Spec`, `Level Design Doc`, `Enemy / Boss Sheet`) with automatic incomplete-section and `TBD`/`TODO` checks.
+2. **Trace Mechanics Across Modules:** Tag any feature with `#mechanic-name` or `[[Concept Name]]` in `GDD.md`, `IDEAS.md`, `TASK_BOARD.md`, `BALANCE.json`, `BOARD.json`, `PLAYTEST.json`, or `DEVLOG.md`. The **Design-to-Production Traceability** card on **Overview** links every reference in one place.
+3. **Track Production:** Capture ideas in **Ideas Vault** and promote them to **Kanban**; balance stats in **Balance Sheet** with **Snapshot Baseline** diffs and out-of-range warnings; build and validate branching flows in **Dialogue Graph** (`Graph Valid` / `UNREACHABLE` / `UNLINKED`); link mechanics, SFX, and art to rooms in **Level Board**.
+4. **Use AI Safely:** Open **Settings → AI Providers** to add an API key (or point to local **Ollama**). Attach files in **AI Hub** (token budget shows live as `~tok`), review proposed diffs, and approve edits with automatic snapshots and conflict protection (`409 Conflict` prompt if the file changed on disk).
+5. **Sync & Shortcuts:** Use the **Git** view to commit, pull, and push. Press `Ctrl+K` for the command palette and `Ctrl+Z` / `Ctrl+Y` for undo/redo.
+
 ## Data Safety & Project Files
 
 Everything lives as plain files inside each game folder:
@@ -109,8 +131,9 @@ npm run verify
 
 This runs:
 1. `scripts/verify-api.mjs` — syntax-checks every `server/*.mjs` file, matches every `src/api.ts` call to a real Express route in `server/index.mjs`, and verifies desktop `apiVersion` alignment
-2. `scripts/test-core.mjs` — tests atomic writes, `.gitignore` guard, `TaskBoard`, `Ideas`, `BALANCE.json`, `DIALOGUE.json`, snapshots, and asset trash in a temporary folder
-3. `tsc --noEmit && vite build`
+2. `scripts/test-core.mjs` — tests atomic writes, `.gitignore` guard, `TaskBoard`, `Ideas`, `BALANCE.json`, `DIALOGUE.json`, snapshots, asset trash, and traceability indexing in a temporary folder
+3. `scripts/test-security.mjs` — runs 11 HTTP integration tests covering RBAC roles, admin-only `/api/env`, registration policy, password length, `409 Conflict` detection, VPS-blocked host routes, and path traversal checks
+4. `tsc --noEmit && vite build`
 
 ## Optional VPS / Team Mode
 
