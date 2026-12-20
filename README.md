@@ -1,3 +1,5 @@
+![GDD Room Cover](docs/cover.jpg)
+
 # GDD Room
 
 Local-first game design workspace for indie developers and small teams. Open any game project folder (Godot, Unity, Unreal, or plain design docs) and keep your GDD, Kanban, balance sheets, dialogue graphs, concept art, SFX library, playtest logs, and Git sync directly in local Markdown and JSON files.
