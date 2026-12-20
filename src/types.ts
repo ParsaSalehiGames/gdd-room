@@ -146,6 +146,7 @@ export interface AiEditProposal {
   path: string;
   oldContent: string;
   newContent: string;
+  baseRevision?: string;
   isNew: boolean;
   status?: 'pending' | 'approved' | 'rejected' | 'rolled_back';
   snapshotId?: string;
@@ -321,6 +322,9 @@ export interface BoardItem {
   color: string;
   imagePath?: string;
   audioPath?: string;
+  mechanics?: string[];
+  linkedSfx?: string;
+  linkedAsset?: string;
 }
 
 export interface BoardLink {

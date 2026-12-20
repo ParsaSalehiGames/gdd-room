@@ -1554,7 +1554,10 @@ export async function buildProjectTraceability(rootPath) {
   }
 
   for (const item of board.items || []) {
-    for (const t of extractTraceTags(`${item.title || ''}\n${item.text || ''}`)) {
+    const mechText = Array.isArray(item.mechanics)
+      ? item.mechanics.map((m) => (String(m).startsWith('#') ? m : `#${m}`)).join(' ')
+      : '';
+    for (const t of extractTraceTags(`${item.title || ''}\n${item.text || ''}\n${mechText}`)) {
       ensure(t.id, t.label).board.push({
         id: item.id,
         title: item.title || 'Untitled',

@@ -159,10 +159,12 @@ export async function parseProposals(rootPath, text) {
     const relPath = match[1].trim();
     const newContent = match[2];
     let oldContent = '';
+    let baseRevision = '';
     let isNew = false;
     try {
       const existing = await readProjectFile(rootPath, relPath);
       oldContent = existing.content;
+      baseRevision = existing.revision || '';
     } catch {
       isNew = true;
     }
@@ -172,6 +174,7 @@ export async function parseProposals(rootPath, text) {
       path: relPath,
       oldContent,
       newContent,
+      baseRevision,
       isNew,
     });
   }

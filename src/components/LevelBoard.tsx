@@ -363,9 +363,31 @@ export function LevelBoard({ projectId, data, assets, sfxFiles, onSave }: Props)
                         color: 'var(--text-secondary)',
                         whiteSpace: 'pre-wrap',
                         unicodeBidi: 'plaintext',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
                       }}
                     >
-                      {item.text || 'Click to edit details...'}
+                      <div>{item.text || 'Click to edit details...'}</div>
+                      {(item.mechanics?.length || item.linkedSfx || item.linkedAsset) ? (
+                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 2 }}>
+                          {(item.mechanics || []).slice(0, 4).map((m) => (
+                            <span key={m} className="badge accent" style={{ fontSize: 10, padding: '1px 5px' }}>
+                              #{m.replace(/^#/, '')}
+                            </span>
+                          ))}
+                          {item.linkedSfx && (
+                            <span className="badge" style={{ fontSize: 10, padding: '1px 5px' }} title={item.linkedSfx}>
+                              <Volume2 size={9} /> {item.linkedSfx.split('/').pop()}
+                            </span>
+                          )}
+                          {item.linkedAsset && (
+                            <span className="badge" style={{ fontSize: 10, padding: '1px 5px' }} title={item.linkedAsset}>
+                              <ImagePlus size={9} /> {item.linkedAsset.split('/').pop()}
+                            </span>
+                          )}
+                        </div>
+                      ) : null}
                     </div>
                   )}
                 </div>
@@ -405,6 +427,73 @@ export function LevelBoard({ projectId, data, assets, sfxFiles, onSave }: Props)
                   onChange={(e) => updateItem(selected.id, { text: e.target.value })}
                 />
               </div>
+            )}
+
+            {selected.type === 'room' && (
+              <>
+                <div className="field">
+                  <label>Linked Mechanics (Traceability tags)</label>
+                  <input
+                    className="input"
+                    dir="auto"
+                    placeholder="e.g. lantern, stealth, flood-gate"
+                    value={(selected.mechanics || []).join(', ')}
+                    onChange={(e) =>
+                      updateItem(selected.id, {
+                        mechanics: e.target.value
+                          .split(',')
+                          .map((s) => s.trim().replace(/^#/, ''))
+                          .filter(Boolean),
+                      })
+                    }
+                  />
+                </div>
+
+                <div className="field">
+                  <label>Linked SFX / Ambience</label>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <select
+                      className="select"
+                      style={{ flex: 1 }}
+                      value={selected.linkedSfx || ''}
+                      onChange={(e) => updateItem(selected.id, { linkedSfx: e.target.value || undefined })}
+                    >
+                      <option value="">None</option>
+                      {sfxFiles.map((s) => (
+                        <option key={s.path} value={s.path}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                    {selected.linkedSfx && (
+                      <button
+                        type="button"
+                        className={`btn sm ${playingAudioId === selected.id ? 'primary' : ''}`}
+                        onClick={() => toggleAudio(selected.id, selected.linkedSfx!)}
+                        title="Preview linked SFX"
+                      >
+                        {playingAudioId === selected.id ? <Square size={12} /> : <Play size={12} />}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label>Linked Concept Art / Asset</label>
+                  <select
+                    className="select"
+                    value={selected.linkedAsset || ''}
+                    onChange={(e) => updateItem(selected.id, { linkedAsset: e.target.value || undefined })}
+                  >
+                    <option value="">None</option>
+                    {assets.map((a) => (
+                      <option key={a.path} value={a.path}>
+                        {a.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </>
             )}
 
             <div className="field">

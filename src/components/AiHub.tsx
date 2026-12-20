@@ -319,11 +319,39 @@ export function AiHub({
     }
   };
 
+  const [contextSizes, setContextSizes] = useState<Record<string, number>>({});
+
   const toggleContext = (filePath: string) => {
     setSelectedContext((prev) =>
       prev.includes(filePath) ? prev.filter((p) => p !== filePath) : [...prev, filePath]
     );
   };
+
+  useEffect(() => {
+    let active = true;
+    const missing = selectedContext.filter((p) => contextSizes[p] === undefined);
+    if (missing.length === 0) return;
+    Promise.all(
+      missing.map(async (p) => {
+        try {
+          const f = await api.readFile(projectId, p);
+          return [p, f.content.length] as const;
+        } catch {
+          return [p, 0] as const;
+        }
+      })
+    ).then((pairs) => {
+      if (!active) return;
+      setContextSizes((prev) => {
+        const next = { ...prev };
+        for (const [p, len] of pairs) next[p] = len;
+        return next;
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [projectId, selectedContext, contextSizes]);
 
   const updateProposal = (msgId: string, propId: string, updater: (p: AiProposal) => AiProposal) => {
     setMessages((prev) =>
@@ -338,13 +366,14 @@ export function AiHub({
     );
   };
 
-  const handleApproveEdit = async (msgId: string, prop: AiEditProposal) => {
+  const handleApproveEdit = async (msgId: string, prop: AiEditProposal, force = false) => {
     try {
       const roleLabel = AI_ROLES.find((r) => r.id === roleId)?.label || 'AI';
       const res = await api.applyAiEdit(projectId, {
         path: prop.path,
         content: prop.newContent,
         label: `${roleLabel}: ${prop.path.split('/').pop()}`,
+        baseRevision: force ? undefined : prop.baseRevision || undefined,
       });
       updateProposal(msgId, prop.id, (p) =>
         p.type === 'edit' ? { ...p, status: 'approved', snapshotId: res.snapshot.id } : p
@@ -352,6 +381,16 @@ export function AiHub({
       await onFileApplied(prop.path);
       await refreshSnapshots();
     } catch (err) {
+      const apiErr = err as { status?: number; message?: string };
+      if (!force && apiErr.status === 409) {
+        const proceed = window.confirm(
+          `Conflict detected on "${prop.path}": this file changed on disk after AI generated this edit.\n\nClick OK to force-apply anyway (a backup snapshot will still be saved), or Cancel to abort.`
+        );
+        if (proceed) {
+          await handleApproveEdit(msgId, prop, true);
+        }
+        return;
+      }
       setError((err as Error).message);
     }
   };
@@ -573,6 +612,21 @@ export function AiHub({
         <button className="btn sm" onClick={() => setShowContextPicker((v) => !v)}>
           <Paperclip size={13} /> Project Context ({activeContext.length} files)
         </button>
+        {activeContext.length > 0 && (() => {
+          const totalChars = activeContext.reduce((acc, p) => acc + (contextSizes[p] || 0), 0);
+          const estTokens = Math.ceil(totalChars / 4);
+          const budgetClass = estTokens > 32000 ? 'red' : estTokens > 12000 ? 'amber' : 'green';
+          const tokLabel = estTokens >= 1000 ? `~${(estTokens / 1000).toFixed(1)}k tok` : `~${estTokens} tok`;
+          return (
+            <span
+              className={`badge ${budgetClass}`}
+              title={`Context files (${totalChars.toLocaleString()} chars):\n${activeContext.join('\n')}`}
+              style={{ fontSize: 11 }}
+            >
+              {tokLabel}
+            </span>
+          );
+        })()}
         {activeFile && !activeContext.includes(activeFile) && (
           <button className="btn ghost sm" onClick={() => toggleContext(activeFile)}>
             + Attach {activeFile.split('/').pop()}

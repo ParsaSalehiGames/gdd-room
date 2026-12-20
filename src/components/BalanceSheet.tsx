@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Table2,
   Plus,
@@ -12,6 +12,8 @@ import {
   ArrowDown,
   Search,
   Copy,
+  GitCompare,
+  AlertTriangle,
 } from 'lucide-react';
 import type { BalanceData, BalanceTable } from '../types';
 
@@ -90,9 +92,75 @@ export function BalanceSheet({ data, onSave }: Props) {
   const [sortState, setSortState] = useState<{ col: string; dir: 'asc' | 'desc' } | null>(null);
   const [renamingSheet, setRenamingSheet] = useState<{ id: string; value: string } | null>(null);
   const [renamingCol, setRenamingCol] = useState<{ oldName: string; value: string } | null>(null);
+  const [baselines, setBaselines] = useState<Record<string, Array<Record<string, string>>>>(() => {
+    try {
+      const raw = localStorage.getItem('gddroom.balance.baselines');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  });
   const csvInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeTable = data.tables.find((t) => t.id === activeId) || data.tables[0];
+  const activeBaseline = activeTable ? baselines[activeTable.id] || null : null;
+
+  const saveBaseline = () => {
+    if (!activeTable) return;
+    const next = { ...baselines, [activeTable.id]: activeTable.rows.map((r) => ({ ...r })) };
+    setBaselines(next);
+    try {
+      localStorage.setItem('gddroom.balance.baselines', JSON.stringify(next));
+    } catch {
+      // ignore storage quota
+    }
+  };
+
+  const clearBaseline = () => {
+    if (!activeTable) return;
+    const next = { ...baselines };
+    delete next[activeTable.id];
+    setBaselines(next);
+    try {
+      localStorage.setItem('gddroom.balance.baselines', JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  };
+
+  const rangeWarnings = useMemo(() => {
+    const flagged = new Map<string, string>();
+    if (!activeTable) return flagged;
+    const nonNegRe = /\b(hp|health|damage|dmg|dps|speed|cost|price|cooldown|cd|armor|defense|mana|stamina|weight|xp|level)\b/i;
+    const pctRe = /\b(chance|rate|drop|crit|percent|%)\b/i;
+    activeTable.rows.forEach((row, rIdx) => {
+      for (const col of activeTable.columns) {
+        const raw = String(row[col] || '').trim();
+        if (!raw) continue;
+        const num = Number(raw.replace(/%$/, ''));
+        if (Number.isNaN(num)) continue;
+        if (nonNegRe.test(col) && num < 0) {
+          flagged.set(`${rIdx}:${col}`, `${col} is negative (${num})`);
+        } else if (pctRe.test(col) && (num < 0 || num > 100)) {
+          flagged.set(`${rIdx}:${col}`, `${col} outside 0–100 (${num})`);
+        }
+      }
+    });
+    return flagged;
+  }, [activeTable]);
+
+  const diffCount = useMemo(() => {
+    if (!activeTable || !activeBaseline) return 0;
+    let count = 0;
+    activeTable.rows.forEach((row, rIdx) => {
+      const baseRow = activeBaseline[rIdx];
+      if (!baseRow) return;
+      for (const col of activeTable.columns) {
+        if ((row[col] || '') !== (baseRow[col] || '')) count += 1;
+      }
+    });
+    return count;
+  }, [activeTable, activeBaseline]);
 
   const updateActiveTable = async (updater: (t: BalanceTable) => BalanceTable) => {
     if (!activeTable) return;
@@ -321,9 +389,35 @@ export function BalanceSheet({ data, onSave }: Props) {
           </span>
           Balance Sheet
           <span className="badge">BALANCE.json</span>
+          {rangeWarnings.size > 0 && (
+            <span
+              className="badge amber"
+              title={Array.from(rangeWarnings.values()).slice(0, 10).join('\n')}
+            >
+              <AlertTriangle size={11} /> {rangeWarnings.size} range warning{rangeWarnings.size > 1 ? 's' : ''}
+            </span>
+          )}
+          {activeBaseline && (
+            <span className={`badge ${diffCount > 0 ? 'accent' : 'green'}`}>
+              <GitCompare size={11} /> {diffCount} cell{diffCount === 1 ? '' : 's'} changed
+            </span>
+          )}
         </h2>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            className={`btn sm ${activeBaseline ? 'primary' : ''}`}
+            type="button"
+            onClick={activeBaseline ? clearBaseline : saveBaseline}
+            disabled={!activeTable}
+            title={
+              activeBaseline
+                ? 'Clear baseline comparison snapshot'
+                : 'Snapshot current values as a baseline to track balance deltas'
+            }
+          >
+            <GitCompare size={13} /> {activeBaseline ? 'Clear Baseline' : 'Snapshot Baseline'}
+          </button>
           <button
             className="btn sm"
             type="button"
@@ -612,15 +706,30 @@ export function BalanceSheet({ data, onSave }: Props) {
                   {activeTable.columns.map((col) => {
                     const val = row[col] || '';
                     const lineCount = Math.max(1, Math.min(6, Math.ceil(val.length / 28), val.split('\n').length + (val.length > 28 ? 1 : 0)));
+                    const baseVal = activeBaseline?.[rIdx]?.[col];
+                    const hasDiff = baseVal !== undefined && baseVal !== val;
+                    const rangeMsg = rangeWarnings.get(`${rIdx}:${col}`);
+                    let deltaLabel = '';
+                    if (hasDiff) {
+                      const prevN = Number(String(baseVal).replace(/%$/, ''));
+                      const curN = Number(String(val).replace(/%$/, ''));
+                      if (!Number.isNaN(prevN) && !Number.isNaN(curN) && baseVal !== '' && val !== '') {
+                        const pct = prevN !== 0 ? Math.round(((curN - prevN) / Math.abs(prevN)) * 100) : null;
+                        deltaLabel = `${baseVal} → ${val}${pct !== null ? ` (${pct >= 0 ? '+' : ''}${pct}%)` : ''}`;
+                      } else {
+                        deltaLabel = `was: ${baseVal || '(empty)'}`;
+                      }
+                    }
                     return (
                       <td key={col} style={{ padding: '4px 6px', verticalAlign: 'top', minWidth: 150 }}>
                         <textarea
                           className="textarea"
                           dir="auto"
                           rows={lineCount}
+                          title={rangeMsg || undefined}
                           style={{
-                            border: '1px solid transparent',
-                            background: 'transparent',
+                            border: `1px solid ${rangeMsg ? 'var(--amber)' : hasDiff ? 'var(--accent)' : 'transparent'}`,
+                            background: hasDiff ? 'var(--accent-soft)' : 'transparent',
                             padding: '6px 8px',
                             fontSize: 13,
                             lineHeight: 1.45,
@@ -631,6 +740,16 @@ export function BalanceSheet({ data, onSave }: Props) {
                           value={val}
                           onChange={(e) => handleCellChange(rIdx, col, e.target.value)}
                         />
+                        {hasDiff && (
+                          <div style={{ fontSize: 10.5, color: 'var(--accent)', padding: '2px 6px 0', fontWeight: 600 }}>
+                            {deltaLabel}
+                          </div>
+                        )}
+                        {rangeMsg && (
+                          <div style={{ fontSize: 10.5, color: 'var(--amber)', padding: '2px 6px 0' }}>
+                            ⚠ {rangeMsg}
+                          </div>
+                        )}
                       </td>
                     );
                   })}
