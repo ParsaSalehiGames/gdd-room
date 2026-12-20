@@ -22,6 +22,8 @@ ENV NODE_ENV=production \
     VPS_MODE=true \
     HOST=0.0.0.0 \
     PORT=3001 \
+    DATA_DIR=/app/data \
+    ALLOW_PUBLIC_REGISTRATION=false \
     WORKSPACES_ROOT=/data/workspaces
 
 COPY package.json package-lock.json ./
