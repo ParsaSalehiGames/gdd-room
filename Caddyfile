@@ -1,0 +1,14 @@
+# Replace studio.yourdomain.com with your actual domain (DNS A record -> VPS IP).
+# Caddy provisions and renews Let's Encrypt HTTPS certificates automatically.
+
+studio.yourdomain.com {
+    encode zstd gzip
+
+    reverse_proxy studiolite:3001 {
+        # Disable response buffering so SSE (/api/projects/:id/events) streams in real time
+        flush_interval -1
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

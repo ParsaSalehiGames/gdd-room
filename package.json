@@ -1,0 +1,31 @@
+{
+  "name": "gdd-room",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:server": "node --watch server/index.mjs",
+    "dev:client": "vite",
+    "dev": "node server/dev.mjs",
+    "build": "tsc --noEmit && vite build",
+    "verify": "node scripts/verify-api.mjs && node scripts/test-core.mjs && npm run build",
+    "build:exe": "node scripts/build-exe.mjs",
+    "build:desktop": "npm run build && dotnet publish desktop/GDDRoom.csproj -c Release -o GDDRoomDesktop",
+    "start": "node server/index.mjs"
+  },
+  "dependencies": {
+    "diff": "^7.0.0",
+    "express": "^4.21.2",
+    "lucide-react": "^0.469.0",
+    "marked": "^15.0.6",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.11"
+  }
+}

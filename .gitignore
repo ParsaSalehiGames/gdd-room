@@ -1,0 +1,15 @@
+node_modules/
+dist/
+build-sea/
+StudioLite.exe
+GDDRoomDesktop/
+StudioLiteDesktop/
+desktop/bin/
+desktop/obj/
+.env
+.env.*
+!.env.example
+studio.projects.json
+studio.users.json
+.studiolite/
+*.log

@@ -1,0 +1,43 @@
+services:
+  studiolite:
+    build: .
+    container_name: studiolite
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      VPS_MODE: "true"
+      HOST: 0.0.0.0
+      PORT: 3001
+      WORKSPACES_ROOT: /data/workspaces
+    volumes:
+      - ./data/workspaces:/data/workspaces
+      - ./data/config:/app/data
+    expose:
+      - "3001"
+    networks:
+      - studiolite_net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: studiolite-caddy
+    restart: unless-stopped
+    depends_on:
+      - studiolite
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - studiolite_net
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  studiolite_net:
+    driver: bridge

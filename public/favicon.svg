@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="GDD Room">
+  <rect x="10" y="10" width="492" height="492" rx="112" fill="#141412" stroke="#2a2a26" stroke-width="10"/>
+  <g transform="translate(256 256) scale(1.22) translate(-256 -256)">
+    <path fill="#f3f2ed" d="M 390 126 L 218 126 A 96 96 0 0 0 122 222 L 122 290 A 96 96 0 0 0 218 386 L 316 386 L 316 330 L 218 330 A 40 40 0 0 1 178 290 L 178 222 A 40 40 0 0 1 218 182 L 334 182 Z"/>
+    <polygon fill="#e86f3a" points="284,228 390,228 390,386 334,386 334,284 228,284"/>
+  </g>
+</svg>
