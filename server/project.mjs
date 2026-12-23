@@ -1619,3 +1619,420 @@ export async function buildProjectTraceability(rootPath) {
     },
   };
 }
+
+// Comprehensive Project Doctor static analysis
+export async function runProjectDoctor(rootPath) {
+  const [gddMd, stateMd, taskMd, devlogMd, meta, balance, dialogue, board, playtest, git] =
+    await Promise.all([
+      readTextIfExists(path.join(rootPath, 'GDD.md')),
+      readTextIfExists(path.join(rootPath, 'PROJECT_STATE.md')),
+      readTextIfExists(path.join(rootPath, 'TASK_BOARD.md')),
+      readTextIfExists(path.join(rootPath, 'DEVLOG.md')),
+      readProjectMeta(rootPath),
+      readBalanceData(rootPath),
+      readDialogueData(rootPath),
+      readBoardData(rootPath),
+      readPlaytestData(rootPath),
+      getGitSummary(rootPath),
+    ]);
+
+  const findings = [];
+  const addFinding = (item) => findings.push(item);
+
+  // 1. GDD Completeness, Missing Design Sections & TBD/TODOs
+  const combinedDesign = `${gddMd}\n${stateMd}`.trim();
+  const gddWords = gddMd.trim() ? gddMd.trim().split(/\s+/).length : 0;
+  const tbdMatches = combinedDesign.match(/\b(TBD|TODO|FIXME)\b/gi) || [];
+  const gddLines = gddMd.split(/\r?\n/);
+  const emptyHeadings = [];
+  for (let i = 0; i < gddLines.length; i += 1) {
+    const cur = gddLines[i].trim();
+    if (/^#{1,4}\s+/.test(cur)) {
+      let j = i + 1;
+      while (j < gddLines.length && gddLines[j].trim() === '') j += 1;
+      if (j >= gddLines.length || /^#{1,4}\s+/.test(gddLines[j].trim())) {
+        emptyHeadings.push(cur.replace(/^#+\s+/, ''));
+      }
+    }
+  }
+  const coreSections = [
+    { label: 'Core Loop', re: /core\s*(gameplay)?\s*loop/i },
+    { label: 'Mechanics', re: /mechanic|system/i },
+    { label: 'Art / Audio', re: /art|audio|sfx|sound|visual/i },
+  ];
+  const missingSections = gddMd
+    ? coreSections.filter((s) => !s.re.test(gddMd)).map((s) => s.label)
+    : coreSections.map((s) => s.label);
+
+  if (!gddMd.trim() || gddWords < 40) {
+    addFinding({
+      id: 'gdd-completeness',
+      category: 'Design',
+      status: 'fail',
+      title: 'GDD.md is missing or sparse',
+      detail: `${gddWords} words in GDD.md. Add High Concept, Core Loop, and Mechanics.`,
+      targetView: 'docs',
+      actionLabel: 'Edit GDD',
+    });
+  } else if (missingSections.length > 0 || emptyHeadings.length > 0) {
+    const parts = [];
+    if (missingSections.length > 0) parts.push(`Missing sections: ${missingSections.join(', ')}`);
+    if (emptyHeadings.length > 0) parts.push(`${emptyHeadings.length} empty heading(s)`);
+    addFinding({
+      id: 'gdd-completeness',
+      category: 'Design',
+      status: 'warn',
+      title: 'GDD has incomplete sections',
+      detail: `${gddWords} words · ${parts.join(' · ')}`,
+      targetView: 'docs',
+      actionLabel: 'Review GDD',
+    });
+  } else {
+    addFinding({
+      id: 'gdd-completeness',
+      category: 'Design',
+      status: 'pass',
+      title: 'GDD core structure complete',
+      detail: `${gddWords} words across core design sections.`,
+      targetView: 'docs',
+      actionLabel: 'Open GDD',
+    });
+  }
+
+  if (tbdMatches.length > 0) {
+    addFinding({
+      id: 'gdd-tbd',
+      category: 'Design',
+      status: tbdMatches.length >= 5 ? 'warn' : 'warn',
+      title: `${tbdMatches.length} unresolved TBD/TODO item${tbdMatches.length > 1 ? 's' : ''}`,
+      detail: 'Resolve placeholders in GDD.md and PROJECT_STATE.md before locking scope.',
+      targetView: 'docs',
+      actionLabel: 'Resolve',
+    });
+  }
+
+  // 2. Sprint Status & Task Distribution
+  const taskBoard = parseTaskBoard(taskMd);
+  let totalTasks = 0;
+  let doneTasks = 0;
+  let inProgressTasks = 0;
+  for (const col of taskBoard.columns) {
+    totalTasks += col.items.length;
+    if (/done|complete|finished/i.test(col.name)) doneTasks += col.items.length;
+    else if (/progress|doing|active/i.test(col.name)) inProgressTasks += col.items.length;
+  }
+  const openTasks = Math.max(0, totalTasks - doneTasks);
+
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const sprint = meta.sprint || { name: '', goal: '', startDate: '', endDate: '' };
+  if (!sprint.name?.trim()) {
+    addFinding({
+      id: 'sprint-status',
+      category: 'Production',
+      status: 'warn',
+      title: 'No active sprint configured',
+      detail: 'Set a sprint name and end date to track milestone deadlines.',
+      targetView: 'kanban',
+      actionLabel: 'Set Sprint',
+    });
+  } else if (sprint.endDate && sprint.endDate < todayStr && openTasks > 0) {
+    addFinding({
+      id: 'sprint-status',
+      category: 'Production',
+      status: 'fail',
+      title: `Sprint "${sprint.name}" is overdue`,
+      detail: `Ended ${sprint.endDate} with ${openTasks} open task${openTasks > 1 ? 's' : ''} remaining.`,
+      targetView: 'kanban',
+      actionLabel: 'Review Sprint',
+    });
+  } else {
+    addFinding({
+      id: 'sprint-status',
+      category: 'Production',
+      status: 'pass',
+      title: `Active sprint: ${sprint.name}`,
+      detail: sprint.endDate ? `Ends ${sprint.endDate} · ${doneTasks}/${totalTasks} done` : `${doneTasks}/${totalTasks} done`,
+      targetView: 'kanban',
+      actionLabel: 'Open Board',
+    });
+  }
+
+  if (totalTasks === 0) {
+    addFinding({
+      id: 'task-distribution',
+      category: 'Production',
+      status: 'warn',
+      title: 'Kanban board has no tasks',
+      detail: 'Break down your GDD into actionable tasks in TASK_BOARD.md.',
+      targetView: 'kanban',
+      actionLabel: 'Add Tasks',
+    });
+  } else if (inProgressTasks > 5) {
+    addFinding({
+      id: 'task-distribution',
+      category: 'Production',
+      status: 'warn',
+      title: `High WIP: ${inProgressTasks} tasks In Progress`,
+      detail: `${openTasks} open, ${doneTasks} done. Consider limiting simultaneous WIP.`,
+      targetView: 'kanban',
+      actionLabel: 'Triage',
+    });
+  } else {
+    addFinding({
+      id: 'task-distribution',
+      category: 'Production',
+      status: 'pass',
+      title: `Task distribution healthy (${doneTasks}/${totalTasks} done)`,
+      detail: `${inProgressTasks} in progress · ${Math.max(0, openTasks - inProgressTasks)} queued.`,
+      targetView: 'kanban',
+      actionLabel: 'Board',
+    });
+  }
+
+  // 3. Git Hygiene
+  if (!git.isRepo) {
+    addFinding({
+      id: 'git-status',
+      category: 'Version Control',
+      status: 'warn',
+      title: 'Git repository not initialized',
+      detail: 'Initialize Git to protect GDD, balance tables, and assets with version history.',
+      targetView: 'git',
+      actionLabel: 'Init Git',
+    });
+  } else if (git.dirtyCount > 0 || git.ahead > 0) {
+    const parts = [];
+    if (git.dirtyCount > 0) parts.push(`${git.dirtyCount} uncommitted change${git.dirtyCount > 1 ? 's' : ''}`);
+    if (git.ahead > 0) parts.push(`${git.ahead} unpushed commit${git.ahead > 1 ? 's' : ''}`);
+    addFinding({
+      id: 'git-status',
+      category: 'Version Control',
+      status: git.dirtyCount >= 15 ? 'fail' : 'warn',
+      title: `Git workspace has pending work (${git.branch})`,
+      detail: parts.join(' · '),
+      targetView: 'git',
+      actionLabel: 'Commit / Sync',
+    });
+  } else {
+    addFinding({
+      id: 'git-status',
+      category: 'Version Control',
+      status: 'pass',
+      title: `Git clean on ${git.branch}`,
+      detail: git.remote ? 'Synced with remote.' : 'Local commits clean (no remote configured).',
+      targetView: 'git',
+      actionLabel: 'Git Panel',
+    });
+  }
+
+  // 4. Missing or Broken Asset References
+  const referencedAssets = new Set();
+  if (meta.coverImage) referencedAssets.add(meta.coverImage);
+  for (const p of Object.values(meta.ideaImages || {})) if (p) referencedAssets.add(p);
+  for (const p of Object.values(meta.taskImages || {})) if (p) referencedAssets.add(p);
+  for (const item of board.items || []) {
+    if (item.imagePath) referencedAssets.add(item.imagePath);
+    if (item.audioPath) referencedAssets.add(item.audioPath);
+    if (item.linkedAsset) referencedAssets.add(item.linkedAsset);
+    if (item.linkedSfx) referencedAssets.add(item.linkedSfx);
+  }
+  const brokenAssets = [];
+  for (const rel of referencedAssets) {
+    if (/^https?:\/\//i.test(rel)) continue;
+    try {
+      const full = resolveSafePath(rootPath, rel);
+      if (!(await pathExists(full))) brokenAssets.push(rel);
+    } catch {
+      brokenAssets.push(rel);
+    }
+  }
+  if (brokenAssets.length > 0) {
+    addFinding({
+      id: 'asset-refs',
+      category: 'Assets',
+      status: 'fail',
+      title: `${brokenAssets.length} broken asset reference${brokenAssets.length > 1 ? 's' : ''}`,
+      detail: `Missing on disk: ${brokenAssets.slice(0, 3).join(', ')}${brokenAssets.length > 3 ? '…' : ''}`,
+      targetView: 'art',
+      actionLabel: 'Inspect Assets',
+    });
+  }
+
+  // 5. Dialogue Graph Validation
+  const dialogueIssues = [];
+  for (const g of dialogue.graphs || []) {
+    const nodes = Array.isArray(g.nodes) ? g.nodes : [];
+    const nodeIds = new Set(nodes.map((n) => n.id));
+    if (nodes.length > 0 && (!g.startNodeId || !nodeIds.has(g.startNodeId))) {
+      dialogueIssues.push(`${g.name}: invalid start node`);
+    }
+    const reachable = new Set();
+    if (g.startNodeId && nodeIds.has(g.startNodeId)) {
+      const queue = [g.startNodeId];
+      while (queue.length > 0) {
+        const curId = queue.shift();
+        if (reachable.has(curId)) continue;
+        reachable.add(curId);
+        const node = nodes.find((n) => n.id === curId);
+        for (const ch of node?.choices || []) {
+          if (ch.nextNodeId && nodeIds.has(ch.nextNodeId) && !reachable.has(ch.nextNodeId)) {
+            queue.push(ch.nextNodeId);
+          }
+        }
+      }
+    }
+    for (const node of nodes) {
+      if (!String(node.text || '').trim()) {
+        dialogueIssues.push(`${g.name}: empty text on node ${node.id}`);
+      }
+      if (reachable.size > 0 && !reachable.has(node.id)) {
+        dialogueIssues.push(`${g.name}: unreachable node "${node.speaker || node.id}"`);
+      }
+      for (const ch of node.choices || []) {
+        if (ch.nextNodeId && !nodeIds.has(ch.nextNodeId)) {
+          dialogueIssues.push(`${g.name}: broken link "${ch.label}" -> ${ch.nextNodeId}`);
+        }
+      }
+    }
+  }
+  if (dialogueIssues.length > 0) {
+    addFinding({
+      id: 'dialogue-validation',
+      category: 'Design',
+      status: 'warn',
+      title: `${dialogueIssues.length} dialogue graph issue${dialogueIssues.length > 1 ? 's' : ''}`,
+      detail: dialogueIssues.slice(0, 2).join(' · '),
+      targetView: 'dialogue',
+      actionLabel: 'Fix Graph',
+    });
+  }
+
+  // 6. Balance Configuration Warnings
+  const balanceIssues = [];
+  const nonNegRe = /(^|[\s_-])(hp|health|damage|dmg|dps|speed|cost|price|cooldown|cd|armor|defense|mana|stamina|weight|xp|level)($|[\s_-])/i;
+  const pctRe = /(chance|rate|drop|crit|percent|%)/i;
+  for (const tbl of balance.tables || []) {
+    if (!tbl.rows || tbl.rows.length === 0) {
+      balanceIssues.push(`Empty table "${tbl.name}"`);
+      continue;
+    }
+    const seenIds = new Set();
+    for (const row of tbl.rows) {
+      const idVal = String(row.ID || '').trim();
+      if (idVal) {
+        if (seenIds.has(idVal)) balanceIssues.push(`${tbl.name}: duplicate ID "${idVal}"`);
+        seenIds.add(idVal);
+      }
+      for (const col of tbl.columns || []) {
+        const raw = String(row[col] || '').trim();
+        if (!raw) continue;
+        const num = Number(raw.replace(/%$/, ''));
+        if (Number.isNaN(num)) continue;
+        if (nonNegRe.test(col) && num < 0) {
+          balanceIssues.push(`${tbl.name}: negative ${col} (${num})`);
+        } else if (pctRe.test(col) && (num < 0 || num > 100)) {
+          balanceIssues.push(`${tbl.name}: ${col} out of 0–100 (${num})`);
+        }
+      }
+    }
+  }
+  if (balanceIssues.length > 0) {
+    addFinding({
+      id: 'balance-warnings',
+      category: 'Systems',
+      status: 'warn',
+      title: `${balanceIssues.length} balance warning${balanceIssues.length > 1 ? 's' : ''}`,
+      detail: balanceIssues.slice(0, 2).join(' · '),
+      targetView: 'balance',
+      actionLabel: 'Review Balance',
+    });
+  }
+
+  // 7. Playtest Issues
+  const openBugs = (playtest.bugs || []).filter((b) => b.status === 'Open');
+  const criticalBugs = openBugs.filter((b) => b.severity === 'Critical' || b.severity === 'High');
+  if (criticalBugs.length > 0) {
+    addFinding({
+      id: 'playtest-bugs',
+      category: 'Validation',
+      status: 'fail',
+      title: `${criticalBugs.length} open Critical/High playtest bug${criticalBugs.length > 1 ? 's' : ''}`,
+      detail: `${openBugs.length} total open bugs in PLAYTEST.json.`,
+      targetView: 'playtest',
+      actionLabel: 'Inspect Bugs',
+    });
+  } else if (openBugs.length > 0) {
+    addFinding({
+      id: 'playtest-bugs',
+      category: 'Validation',
+      status: 'warn',
+      title: `${openBugs.length} open playtest bug${openBugs.length > 1 ? 's' : ''}`,
+      detail: 'No Critical/High blockers open.',
+      targetView: 'playtest',
+      actionLabel: 'View Bugs',
+    });
+  } else {
+    addFinding({
+      id: 'playtest-bugs',
+      category: 'Validation',
+      status: 'pass',
+      title: 'Zero open playtest bugs',
+      detail: `${(playtest.builds || []).length} build(s) logged.`,
+      targetView: 'playtest',
+      actionLabel: 'Playtest',
+    });
+  }
+
+  // 8. Recent Development Activity
+  const devlogEntries = parseDevlog(devlogMd);
+  const latestDevlogDate = devlogEntries[0]?.date || '';
+  if (devlogEntries.length === 0) {
+    addFinding({
+      id: 'recent-activity',
+      category: 'Activity',
+      status: 'warn',
+      title: 'No devlog entries recorded',
+      detail: 'Log progress milestones in DEVLOG.md to track development momentum.',
+      targetView: 'devlog',
+      actionLabel: 'Write Devlog',
+    });
+  } else {
+    const daysAgo = latestDevlogDate
+      ? Math.max(0, Math.floor((Date.now() - Date.parse(latestDevlogDate)) / 86400000))
+      : 0;
+    addFinding({
+      id: 'recent-activity',
+      category: 'Activity',
+      status: daysAgo > 14 ? 'warn' : 'pass',
+      title:
+        daysAgo > 14
+          ? `Last devlog entry was ${daysAgo} days ago`
+          : `Recent devlog activity (${latestDevlogDate})`,
+      detail: `${devlogEntries.length} total devlog entries.`,
+      targetView: 'devlog',
+      actionLabel: 'Devlog',
+    });
+  }
+
+  // Honest weighted score: pass = 100%, warn = 50%, fail = 0%
+  const totalChecks = findings.length || 1;
+  const points = findings.reduce(
+    (sum, f) => sum + (f.status === 'pass' ? 1 : f.status === 'warn' ? 0.5 : 0),
+    0
+  );
+  const score = Math.round((points / totalChecks) * 100);
+  const summary = {
+    score,
+    passCount: findings.filter((f) => f.status === 'pass').length,
+    warnCount: findings.filter((f) => f.status === 'warn').length,
+    failCount: findings.filter((f) => f.status === 'fail').length,
+    totalChecks: findings.length,
+    tbdCount: tbdMatches.length,
+    brokenAssetCount: brokenAssets.length,
+    dialogueIssueCount: dialogueIssues.length,
+    balanceWarningCount: balanceIssues.length,
+    openBugCount: openBugs.length,
+  };
+
+  return { summary, findings, checkedAt: new Date().toISOString() };
+}

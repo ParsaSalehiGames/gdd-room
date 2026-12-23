@@ -1,13 +1,516 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { exec, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { readEnvMap } from './env.mjs';
-import { readProjectFile, resolveSafePath } from './project.mjs';
+import { atomicWriteFile, readProjectFile, resolveSafePath } from './project.mjs';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
+
+export const VALID_AI_PROVIDERS = new Set([
+  'gemini',
+  'openai',
+  'anthropic',
+  'openrouter',
+  'ollama',
+  'custom',
+]);
+
+const AI_CHAT_TIMEOUT_MS = Math.max(
+  10000,
+  Math.min(180000, Number(process.env.AI_TIMEOUT_MS) || 60000)
+);
+const AI_DISCOVERY_TIMEOUT_MS = 12000;
+const MAX_CHAT_MESSAGES = 60;
+const MAX_SINGLE_MESSAGE_CHARS = 32000;
+const MAX_TOTAL_MESSAGES_CHARS = 120000;
+const MAX_CONTEXT_FILES = 20;
+const MAX_CONTEXT_PATH_CHARS = 300;
+const MAX_CONTEXT_PER_FILE_CHARS = 24000;
+const MAX_TOTAL_CONTEXT_CHARS = 120000;
+const MAX_ROLE_PROMPT_CHARS = 4000;
+export const MAX_CONVERSATION_TITLE_CHARS = 100;
+export const MAX_CONVERSATION_JSON_BYTES = Math.max(
+  16 * 1024,
+  Number(process.env.AI_MAX_CONVERSATION_BYTES) || 512 * 1024
+);
+export const MAX_CONVERSATIONS_PER_SCOPE = Math.max(
+  1,
+  Number(process.env.AI_MAX_CONVERSATIONS_PER_USER) || 50
+);
+
+function createHttpError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
+export const DEFAULT_PROVIDER_MODELS = {
+  gemini: ['gemini-3.5-flash-lite', 'gemini-3.8-flash'],
+  openai: ['gpt-4o-mini', 'gpt-4o', 'o3-mini'],
+  anthropic: ['claude-sonnet-4-20250514', 'claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest'],
+  openrouter: [
+    'anthropic/claude-sonnet-4',
+    'openai/gpt-4o-mini',
+    'google/gemini-3.5-flash-lite',
+    'deepseek/deepseek-chat-v3-0324',
+  ],
+  ollama: ['llama3.2', 'qwen2.5-coder:7b', 'mistral', 'gemma3'],
+  custom: ['gpt-4o-mini', 'deepseek-chat', 'llama-3.3-70b-versatile'],
+};
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = AI_CHAT_TIMEOUT_MS) {
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      throw new Error(`AI provider request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw err;
+  }
+}
+
+const modelCache = new Map();
+const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+
+export async function listProviderModels(provider, { forceRefresh = false } = {}) {
+  if (!VALID_AI_PROVIDERS.has(provider)) {
+    throw new Error(`Unknown provider: ${provider}`);
+  }
+  const defaults = DEFAULT_PROVIDER_MODELS[provider] || [];
+  const cached = modelCache.get(provider);
+  if (!forceRefresh && cached && Date.now() < cached.expiresAt) {
+    return { provider, models: cached.models, source: cached.source, cached: true };
+  }
+
+  let discovered = [];
+  let source = 'fallback';
+  let note = '';
+
+  try {
+    if (provider === 'gemini') {
+      const key = await getApiKey('GEMINI_API_KEY');
+      if (key) {
+        const res = await fetchWithTimeout(
+          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`,
+          {},
+          AI_DISCOVERY_TIMEOUT_MS
+        );
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && Array.isArray(data.models)) {
+          discovered = data.models
+            .filter(
+              (m) =>
+                Array.isArray(m.supportedGenerationMethods) &&
+                m.supportedGenerationMethods.includes('generateContent')
+            )
+            .map((m) => String(m.name || '').replace(/^models\//, ''))
+            .filter((id) => id && !/embedding|imagen|aqa|tts/i.test(id))
+            .slice(0, 40);
+          if (discovered.length > 0) source = 'live';
+        }
+      } else {
+        note = 'GEMINI_API_KEY not configured';
+      }
+    } else if (provider === 'openai') {
+      const key = await getApiKey('OPENAI_API_KEY');
+      if (key) {
+        const res = await fetchWithTimeout(
+          'https://api.openai.com/v1/models',
+          { headers: { Authorization: `Bearer ${key}` } },
+          AI_DISCOVERY_TIMEOUT_MS
+        );
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && Array.isArray(data.data)) {
+          discovered = data.data
+            .map((m) => String(m.id || ''))
+            .filter((id) => /^(gpt-|o1|o3|o4|chatgpt-)/i.test(id) && !/audio|realtime|transcribe|tts|image/i.test(id))
+            .sort()
+            .slice(0, 40);
+          if (discovered.length > 0) source = 'live';
+        }
+      } else {
+        note = 'OPENAI_API_KEY not configured';
+      }
+    } else if (provider === 'anthropic') {
+      const key = await getApiKey('ANTHROPIC_API_KEY');
+      if (key) {
+        const res = await fetchWithTimeout(
+          'https://api.anthropic.com/v1/models',
+          {
+            headers: {
+              'x-api-key': key,
+              'anthropic-version': '2023-06-01',
+            },
+          },
+          AI_DISCOVERY_TIMEOUT_MS
+        );
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && Array.isArray(data.data)) {
+          discovered = data.data
+            .map((m) => String(m.id || ''))
+            .filter(Boolean)
+            .slice(0, 40);
+          if (discovered.length > 0) source = 'live';
+        }
+      } else {
+        note = 'ANTHROPIC_API_KEY not configured';
+      }
+    } else if (provider === 'openrouter') {
+      const key = await getApiKey('OPENROUTER_API_KEY');
+      const headers = key ? { Authorization: `Bearer ${key}` } : {};
+      const res = await fetchWithTimeout(
+        'https://openrouter.ai/api/v1/models',
+        { headers },
+        AI_DISCOVERY_TIMEOUT_MS
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data.data)) {
+        const ids = data.data.map((m) => String(m.id || '')).filter(Boolean);
+        discovered = Array.from(new Set([...defaults, ...ids.slice(0, 50)])).slice(0, 60);
+        if (ids.length > 0) source = 'live';
+      }
+    } else if (provider === 'ollama') {
+      const base = ((await getApiKey('OLLAMA_BASE_URL')) || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+      const res = await fetchWithTimeout(`${base}/api/tags`, {}, AI_DISCOVERY_TIMEOUT_MS);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data.models)) {
+        discovered = data.models.map((m) => String(m.name || '')).filter(Boolean).slice(0, 50);
+        if (discovered.length > 0) source = 'live';
+      }
+    } else if (provider === 'custom') {
+      const base = (await getApiKey('CUSTOM_AI_BASE_URL')).replace(/\/+$/, '');
+      if (base) {
+        const key = await getApiKey('CUSTOM_AI_API_KEY');
+        const headers = key ? { Authorization: `Bearer ${key}` } : {};
+        const res = await fetchWithTimeout(`${base}/models`, { headers }, AI_DISCOVERY_TIMEOUT_MS);
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          const arr = Array.isArray(data.data) ? data.data : Array.isArray(data.models) ? data.models : [];
+          discovered = arr.map((m) => String(m.id || m.name || '')).filter(Boolean).slice(0, 50);
+          if (discovered.length > 0) source = 'live';
+        }
+      } else {
+        note = 'CUSTOM_AI_BASE_URL not configured';
+      }
+    }
+  } catch (err) {
+    note = err?.message || 'Model discovery unavailable';
+  }
+
+  const merged = discovered.length > 0 ? Array.from(new Set([...discovered, ...defaults])) : defaults;
+  modelCache.set(provider, {
+    models: merged,
+    source,
+    expiresAt: Date.now() + (source === 'live' ? MODEL_CACHE_TTL_MS : 30000),
+  });
+  return { provider, models: merged, source, note: note || undefined, cached: false };
+}
+
+export function validateAiChatPayload(body) {
+  if (!body || typeof body !== 'object') {
+    return 'Request body must be a JSON object';
+  }
+  const { provider, model, messages, contextPaths, rolePrompt } = body;
+  if (typeof provider !== 'string' || !VALID_AI_PROVIDERS.has(provider)) {
+    return `Invalid provider. Must be one of: ${Array.from(VALID_AI_PROVIDERS).join(', ')}`;
+  }
+  if (model !== undefined && (typeof model !== 'string' || model.length > 160)) {
+    return 'Model must be a string up to 160 characters';
+  }
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return 'messages must be a non-empty array';
+  }
+  if (messages.length > MAX_CHAT_MESSAGES) {
+    return `Too many messages (max ${MAX_CHAT_MESSAGES})`;
+  }
+  let totalChars = 0;
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (!m || typeof m !== 'object') return `messages[${i}] must be an object`;
+    if (m.role !== 'user' && m.role !== 'assistant') {
+      return `messages[${i}].role must be "user" or "assistant"`;
+    }
+    if (typeof m.content !== 'string' || !m.content.trim()) {
+      return `messages[${i}].content must be a non-empty string`;
+    }
+    if (m.content.length > MAX_SINGLE_MESSAGE_CHARS) {
+      return `messages[${i}].content exceeds ${MAX_SINGLE_MESSAGE_CHARS} character limit`;
+    }
+    totalChars += m.content.length;
+  }
+  if (totalChars > MAX_TOTAL_MESSAGES_CHARS) {
+    return `Total conversation text exceeds ${MAX_TOTAL_MESSAGES_CHARS} character limit`;
+  }
+  if (contextPaths !== undefined) {
+    if (!Array.isArray(contextPaths)) return 'contextPaths must be an array of file paths';
+    if (contextPaths.length > MAX_CONTEXT_FILES) {
+      return `Too many context files (max ${MAX_CONTEXT_FILES})`;
+    }
+    for (const p of contextPaths) {
+      if (typeof p !== 'string' || !p.trim() || p.length > 300) {
+        return 'Each contextPaths entry must be a valid relative path string';
+      }
+    }
+  }
+  if (rolePrompt !== undefined && (typeof rolePrompt !== 'string' || rolePrompt.length > MAX_ROLE_PROMPT_CHARS)) {
+    return `rolePrompt must be a string up to ${MAX_ROLE_PROMPT_CHARS} characters`;
+  }
+  return null;
+}
+
+function getAiChatsDir(rootPath, userScope = 'local') {
+  const safeScope = String(userScope || 'local').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'local';
+  return path.join(rootPath, '.studiolite', 'ai-chats', safeScope);
+}
+
+function toConversationSummary(conv) {
+  const msgs = Array.isArray(conv.messages) ? conv.messages : [];
+  return {
+    id: conv.id,
+    title: conv.title || 'Untitled Chat',
+    provider: conv.provider || 'gemini',
+    model: conv.model || '',
+    roleId: conv.roleId || 'general',
+    messageCount: msgs.length,
+    createdAt: conv.createdAt || new Date().toISOString(),
+    updatedAt: conv.updatedAt || conv.createdAt || new Date().toISOString(),
+  };
+}
+
+export async function listAiConversations(rootPath, userScope = 'local') {
+  const dir = getAiChatsDir(rootPath, userScope);
+  let files = [];
+  try {
+    files = (await fs.readdir(dir)).filter((f) => f.endsWith('.json'));
+  } catch {
+    return [];
+  }
+  const items = [];
+  for (const file of files) {
+    try {
+      const raw = await fs.readFile(path.join(dir, file), 'utf8');
+      items.push(toConversationSummary(JSON.parse(raw)));
+    } catch {
+      // skip corrupt conversation file
+    }
+  }
+  items.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  return items.slice(0, 100);
+}
+
+export async function getAiConversation(rootPath, userScope, convId) {
+  if (!/^chat-[a-zA-Z0-9-]+$/.test(String(convId || ''))) {
+    throw new Error('Invalid conversation ID');
+  }
+  const file = path.join(getAiChatsDir(rootPath, userScope), `${convId}.json`);
+  const raw = await fs.readFile(file, 'utf8');
+  return JSON.parse(raw);
+}
+
+export function validateAiConversationPayload(payload, { isUpdate = false } = {}) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { status: 400, error: 'Request body must be a JSON object' };
+  }
+  if (payload.id !== undefined) {
+    if (typeof payload.id !== 'string' || !/^chat-[a-zA-Z0-9-]+$/.test(payload.id)) {
+      return { status: 400, error: 'Invalid conversation ID format' };
+    }
+  }
+  if (payload.title !== undefined) {
+    if (typeof payload.title !== 'string') {
+      return { status: 400, error: 'title must be a string' };
+    }
+    if (payload.title.trim().length > MAX_CONVERSATION_TITLE_CHARS) {
+      return {
+        status: 400,
+        error: `Conversation title exceeds ${MAX_CONVERSATION_TITLE_CHARS} characters`,
+      };
+    }
+    if (isUpdate && payload.title.trim().length === 0) {
+      return { status: 400, error: 'Conversation title cannot be empty' };
+    }
+  }
+  if (payload.provider !== undefined) {
+    if (typeof payload.provider !== 'string' || !VALID_AI_PROVIDERS.has(payload.provider)) {
+      return {
+        status: 400,
+        error: `Invalid provider. Must be one of: ${Array.from(VALID_AI_PROVIDERS).join(', ')}`,
+      };
+    }
+  }
+  if (payload.model !== undefined && (typeof payload.model !== 'string' || payload.model.length > 160)) {
+    return { status: 400, error: 'model must be a string up to 160 characters' };
+  }
+  if (payload.roleId !== undefined && (typeof payload.roleId !== 'string' || payload.roleId.length > 40)) {
+    return { status: 400, error: 'roleId must be a string up to 40 characters' };
+  }
+  if (payload.contextPaths !== undefined) {
+    if (!Array.isArray(payload.contextPaths)) {
+      return { status: 400, error: 'contextPaths must be an array of strings' };
+    }
+    if (payload.contextPaths.length > MAX_CONTEXT_FILES) {
+      return { status: 400, error: `Too many contextPaths (max ${MAX_CONTEXT_FILES})` };
+    }
+    for (const p of payload.contextPaths) {
+      if (typeof p !== 'string' || !p.trim() || p.length > MAX_CONTEXT_PATH_CHARS) {
+        return {
+          status: 400,
+          error: `Each contextPaths entry must be a non-empty string up to ${MAX_CONTEXT_PATH_CHARS} characters`,
+        };
+      }
+    }
+  }
+  if (!isUpdate && payload.messages !== undefined) {
+    if (!Array.isArray(payload.messages)) {
+      return { status: 400, error: 'messages must be an array' };
+    }
+    if (payload.messages.length > MAX_CHAT_MESSAGES) {
+      return { status: 400, error: `Too many messages (max ${MAX_CHAT_MESSAGES})` };
+    }
+    for (let i = 0; i < payload.messages.length; i += 1) {
+      const m = payload.messages[i];
+      if (!m || typeof m !== 'object') {
+        return { status: 400, error: `messages[${i}] must be an object` };
+      }
+      if (m.role !== 'user' && m.role !== 'assistant') {
+        return { status: 400, error: `messages[${i}].role must be "user" or "assistant"` };
+      }
+      if (typeof m.content !== 'string') {
+        return { status: 400, error: `messages[${i}].content must be a string` };
+      }
+      if (m.content.length > MAX_SINGLE_MESSAGE_CHARS) {
+        return {
+          status: 400,
+          error: `messages[${i}].content exceeds ${MAX_SINGLE_MESSAGE_CHARS} character limit`,
+        };
+      }
+    }
+  }
+  return null;
+}
+
+export async function saveAiConversation(rootPath, userScope, payload) {
+  const validation = validateAiConversationPayload(payload, { isUpdate: false });
+  if (validation) {
+    throw createHttpError(validation.status, validation.error);
+  }
+
+  const dir = getAiChatsDir(rootPath, userScope);
+  const existingId =
+    typeof payload?.id === 'string' && /^chat-[a-zA-Z0-9-]+$/.test(payload.id)
+      ? payload.id
+      : `chat-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const file = path.join(dir, `${existingId}.json`);
+  let prevCreatedAt = null;
+  let isExisting = false;
+  try {
+    const prev = JSON.parse(await fs.readFile(file, 'utf8'));
+    prevCreatedAt = prev?.createdAt || null;
+    isExisting = true;
+  } catch {
+    // new conversation
+  }
+
+  // Enforce maximum saved conversations per user/project scope before writing
+  if (!isExisting) {
+    let existingFiles = [];
+    try {
+      existingFiles = (await fs.readdir(dir)).filter((f) => f.endsWith('.json'));
+    } catch {
+      existingFiles = [];
+    }
+    if (existingFiles.length >= MAX_CONVERSATIONS_PER_SCOPE) {
+      throw createHttpError(
+        409,
+        `Conversation limit reached (${MAX_CONVERSATIONS_PER_SCOPE} max per user/project). Delete an older thread first.`
+      );
+    }
+  }
+
+  const now = new Date().toISOString();
+  const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+  const firstUserMsg = messages.find((m) => m?.role === 'user' && typeof m.content === 'string');
+  const autoTitle = firstUserMsg
+    ? firstUserMsg.content.trim().replace(/\s+/g, ' ').slice(0, 56)
+    : 'New Chat';
+  const record = {
+    id: existingId,
+    title: String(payload?.title || autoTitle).trim().slice(0, MAX_CONVERSATION_TITLE_CHARS) || 'New Chat',
+    provider: VALID_AI_PROVIDERS.has(payload?.provider) ? payload.provider : 'gemini',
+    model: String(payload?.model || '').slice(0, 160),
+    roleId: String(payload?.roleId || 'general').slice(0, 40),
+    contextPaths: Array.isArray(payload?.contextPaths) ? payload.contextPaths : [],
+    messages,
+    createdAt: prevCreatedAt || now,
+    updatedAt: now,
+  };
+
+  const serialized = JSON.stringify(record, null, 2) + '\n';
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_CONVERSATION_JSON_BYTES) {
+    throw createHttpError(
+      413,
+      `Conversation exceeds maximum allowed size (${Math.round(MAX_CONVERSATION_JSON_BYTES / 1024)} KB)`
+    );
+  }
+
+  await fs.mkdir(dir, { recursive: true });
+  await atomicWriteFile(file, serialized, 'utf8');
+  return record;
+}
+
+export async function updateAiConversation(rootPath, userScope, convId, updates) {
+  const validation = validateAiConversationPayload(updates, { isUpdate: true });
+  if (validation) {
+    throw createHttpError(validation.status, validation.error);
+  }
+  const existing = await getAiConversation(rootPath, userScope, convId);
+  if (typeof updates?.title === 'string' && updates.title.trim()) {
+    existing.title = updates.title.trim();
+  }
+  if (VALID_AI_PROVIDERS.has(updates?.provider)) {
+    existing.provider = updates.provider;
+  }
+  if (typeof updates?.model === 'string') {
+    existing.model = updates.model;
+  }
+  if (Array.isArray(updates?.contextPaths)) {
+    existing.contextPaths = updates.contextPaths;
+  }
+  existing.updatedAt = new Date().toISOString();
+
+  const serialized = JSON.stringify(existing, null, 2) + '\n';
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_CONVERSATION_JSON_BYTES) {
+    throw createHttpError(
+      413,
+      `Conversation exceeds maximum allowed size (${Math.round(MAX_CONVERSATION_JSON_BYTES / 1024)} KB)`
+    );
+  }
+
+  const file = path.join(getAiChatsDir(rootPath, userScope), `${convId}.json`);
+  await atomicWriteFile(file, serialized, 'utf8');
+  return existing;
+}
+
+export async function deleteAiConversation(rootPath, userScope, convId) {
+  if (!/^chat-[a-zA-Z0-9-]+$/.test(String(convId || ''))) {
+    throw new Error('Invalid conversation ID');
+  }
+  const file = path.join(getAiChatsDir(rootPath, userScope), `${convId}.json`);
+  try {
+    await fs.unlink(file);
+    return { deleted: true, id: convId };
+  } catch (err) {
+    if (err.code === 'ENOENT') return { deleted: false, id: convId };
+    throw err;
+  }
+}
 
 async function getApiKey(name) {
   const map = await readEnvMap();
@@ -138,11 +641,15 @@ function buildSystemPrompt(projectName, engine, contextFiles, rolePrompt) {
 
   if (contextFiles.length > 0) {
     parts.push('', '=== ATTACHED PROJECT FILES ===');
+    let remainingBudget = MAX_TOTAL_CONTEXT_CHARS;
     for (const file of contextFiles) {
+      if (remainingBudget <= 0) break;
+      const limit = Math.min(MAX_CONTEXT_PER_FILE_CHARS, remainingBudget);
       const clipped =
-        file.content.length > 24000
-          ? file.content.slice(0, 24000) + '\n... [truncated]'
+        file.content.length > limit
+          ? file.content.slice(0, limit) + '\n... [truncated]'
           : file.content;
+      remainingBudget -= clipped.length;
       parts.push(`\n--- FILE: ${file.path} ---\n${clipped}`);
     }
   }
@@ -244,7 +751,7 @@ export async function runAiChat({
       parts: [{ text: m.content }],
     }));
 
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -272,7 +779,7 @@ export async function runAiChat({
       })),
     ];
 
-    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+    const res = await fetchWithTimeout('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -299,7 +806,7 @@ export async function runAiChat({
       content: m.content,
     }));
 
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
+    const res = await fetchWithTimeout('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -337,7 +844,7 @@ export async function runAiChat({
       })),
     ];
 
-    const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    const res = await fetchWithTimeout('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -368,7 +875,7 @@ export async function runAiChat({
       })),
     ];
 
-    const res = await fetch(`${base}/v1/chat/completions`, {
+    const res = await fetchWithTimeout(`${base}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -399,7 +906,7 @@ export async function runAiChat({
     const headers = { 'Content-Type': 'application/json' };
     if (key) headers.Authorization = `Bearer ${key}`;
 
-    const res = await fetch(`${base}/chat/completions`, {
+    const res = await fetchWithTimeout(`${base}/chat/completions`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -426,23 +933,29 @@ export async function runAiChat({
   };
 }
 
-export async function runLocalCommand(rootPath, command) {
+export async function runLocalCommand(rootPath, command, timeoutMs = 30000) {
   const clean = String(command || '').trim();
   if (!clean) throw new Error('Command is required');
+  if (clean.length > 4000) throw new Error('Command exceeds maximum allowed length (4000 chars)');
+  const safeTimeout = Math.max(1000, Math.min(120000, Number(timeoutMs) || 30000));
   try {
     const { stdout, stderr } = await execAsync(clean, {
       cwd: rootPath,
-      timeout: 30000,
+      timeout: safeTimeout,
       maxBuffer: 2 * 1024 * 1024,
       windowsHide: true,
     });
-    return { ok: true, exitCode: 0, stdout: stdout.trim(), stderr: stderr.trim() };
+    return { ok: true, timedOut: false, exitCode: 0, stdout: stdout.trim(), stderr: stderr.trim() };
   } catch (err) {
+    const timedOut = Boolean(err.killed && err.signal === 'SIGTERM');
     return {
       ok: false,
-      exitCode: typeof err.code === 'number' ? err.code : 1,
+      timedOut,
+      exitCode: timedOut ? 124 : typeof err.code === 'number' ? err.code : 1,
       stdout: (err.stdout || '').trim(),
-      stderr: (err.stderr || err.message || 'Command failed').trim(),
+      stderr: timedOut
+        ? `Command timed out after ${Math.round(safeTimeout / 1000)}s`
+        : (err.stderr || err.message || 'Command failed').trim(),
     };
   }
 }

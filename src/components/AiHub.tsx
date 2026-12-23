@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { marked } from 'marked';
 import { diffLines } from 'diff';
 import {
@@ -14,11 +14,17 @@ import {
   History,
   RotateCcw,
   Pin,
+  MessageSquarePlus,
+  MessageSquare,
+  Pencil,
+  RefreshCw,
+  AlertTriangle,
 } from 'lucide-react';
 import { api } from '../api';
 import { sanitizeHtml } from '../utils/sanitize';
 import type {
   AiCmdProposal,
+  AiConversationSummary,
   AiEditProposal,
   AiProposal,
   AiProvider,
@@ -34,8 +40,16 @@ interface Props {
   activeFile: string;
   tree: FileNode[];
   envStatus: EnvStatus | null;
+  vpsMode?: boolean;
   onOpenSettings: () => void;
   onFileApplied: (relPath: string) => Promise<void>;
+}
+
+const DESTRUCTIVE_CMD_RE =
+  /\b(rm\s+-|rm\s+|del\s+|rmdir|remove-item|format\s+|mkfs|dd\s+if=|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|chmod\s+-R|chown\s+-R|shutdown|reboot|taskkill|kill\s+-9)\b|>\s*\/dev\/|curl\b[^|\n]*\|\s*(sh|bash|powershell)/i;
+
+function isDestructiveCommand(cmd: string): boolean {
+  return DESTRUCTIVE_CMD_RE.test(cmd);
 }
 
 const PROVIDER_META: Record<
@@ -206,6 +220,7 @@ export function AiHub({
   activeFile,
   tree,
   envStatus,
+  vpsMode = false,
   onOpenSettings,
   onFileApplied,
 }: Props) {
@@ -213,15 +228,28 @@ export function AiHub({
   const [roleId, setRoleId] = useState<AiRoleId>('general');
   const [model, setModel] = useState<string>(PROVIDER_META.gemini.models[0]);
   const [customModelInput, setCustomModelInput] = useState<string>('');
+  const [discoveredModels, setDiscoveredModels] = useState<
+    Partial<Record<AiProvider, { models: string[]; source: 'live' | 'fallback'; note?: string }>>
+  >({});
+  const [loadingModels, setLoadingModels] = useState(false);
+
   const [roleModels, setRoleModels] = useState<Partial<Record<AiRoleId, RoleModelPin>>>(() => loadRoleModels());
+  const [conversations, setConversations] = useState<AiConversationSummary[]>([]);
+  const [activeConvId, setActiveConvId] = useState<string>('');
+  const [activeConvTitle, setActiveConvTitle] = useState<string>('');
+  const [showConversations, setShowConversations] = useState<boolean>(true);
+  const [renamingConv, setRenamingConv] = useState<{ id: string; value: string } | null>(null);
+
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  const [retryPayload, setRetryPayload] = useState<ChatMessage[] | null>(null);
 
   const allFiles = useMemo(() => flattenFiles(tree), [tree]);
   const [selectedContext, setSelectedContext] = useState<string[]>(['GDD.md', 'PROJECT_STATE.md']);
   const [showContextPicker, setShowContextPicker] = useState(false);
+  const [contextFilter, setContextFilter] = useState('');
 
   const [showSnapshots, setShowSnapshots] = useState(false);
   const [snapshots, setSnapshots] = useState<FileSnapshot[]>([]);
@@ -231,18 +259,68 @@ export function AiHub({
   const [manualCmd, setManualCmd] = useState('');
   const [manualCmdOut, setManualCmdOut] = useState<CommandResult | null>(null);
   const [runningManualCmd, setRunningManualCmd] = useState(false);
+  const [pendingCmdConfirm, setPendingCmdConfirm] = useState<{
+    command: string;
+    destructive: boolean;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
 
-  const refreshSnapshots = async () => {
+  const refreshSnapshots = useCallback(async () => {
     try {
       setSnapshots(await api.listSnapshots(projectId));
     } catch {
       // ignore initial empty
     }
-  };
+  }, [projectId]);
+
+  const refreshConversations = useCallback(async () => {
+    try {
+      const list = await api.listAiConversations(projectId);
+      setConversations(list);
+    } catch {
+      setConversations([]);
+    }
+  }, [projectId]);
+
+  const fetchModelsForProvider = useCallback(async (target: AiProvider, forceRefresh = false) => {
+    setLoadingModels(true);
+    try {
+      const res = await api.listAiModels(target, forceRefresh);
+      setDiscoveredModels((prev) => ({
+        ...prev,
+        [target]: { models: res.models, source: res.source, note: res.note },
+      }));
+    } catch {
+      // fallback to static list
+    } finally {
+      setLoadingModels(false);
+    }
+  }, []);
 
   useEffect(() => {
+    setActiveConvId('');
+    setActiveConvTitle('');
+    setMessages([]);
+    setError('');
+    setRetryPayload(null);
     void refreshSnapshots();
-  }, [projectId]);
+    void refreshConversations();
+  }, [projectId, refreshSnapshots, refreshConversations]);
+
+  useEffect(() => {
+    if (!discoveredModels[provider]) {
+      void fetchModelsForProvider(provider, false);
+    }
+  }, [provider, discoveredModels, fetchModelsForProvider]);
+
+  useEffect(() => {
+    if (!pendingCmdConfirm) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPendingCmdConfirm(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [pendingCmdConfirm]);
 
   const activeContext = useMemo(
     () => selectedContext.filter((p) => allFiles.includes(p)),
@@ -250,6 +328,12 @@ export function AiHub({
   );
 
   const providerInfo = PROVIDER_META[provider];
+  const providerModels = useMemo(() => {
+    const live = discoveredModels[provider]?.models;
+    const base = live && live.length > 0 ? live : providerInfo.models;
+    return base.includes(model) ? base : [model, ...base];
+  }, [discoveredModels, provider, providerInfo.models, model]);
+  const modelDiscoverySource = discoveredModels[provider]?.source || 'fallback';
   const effectiveModel =
     providerInfo.supportsCustomModel && customModelInput.trim()
       ? customModelInput.trim()
@@ -426,38 +510,119 @@ export function AiHub({
     updateProposal(msgId, propId, (p) => ({ ...p, status: 'rejected' }));
   };
 
-  const handleRunProposalCmd = async (msgId: string, prop: AiCmdProposal) => {
+  const persistConversation = useCallback(
+    async (nextMessages: ChatMessage[], convIdOverride?: string) => {
+      try {
+        const saved = await api.saveAiConversation(projectId, {
+          id: convIdOverride || activeConvId || undefined,
+          title: activeConvTitle || undefined,
+          provider,
+          model: effectiveModel,
+          roleId,
+          contextPaths: activeContext,
+          messages: nextMessages,
+        });
+        setActiveConvId(saved.id);
+        setActiveConvTitle(saved.title);
+        await refreshConversations();
+      } catch {
+        // non-blocking persistence error
+      }
+    },
+    [projectId, activeConvId, activeConvTitle, provider, effectiveModel, roleId, activeContext, refreshConversations]
+  );
+
+  const handleOpenConversation = async (convId: string) => {
+    setError('');
+    setRetryPayload(null);
     try {
-      const output = await api.runCommand(projectId, prop.command);
-      updateProposal(msgId, prop.id, (p) =>
-        p.type === 'cmd' ? { ...p, status: 'ran', output } : p
-      );
+      const conv = await api.getAiConversation(projectId, convId);
+      setActiveConvId(conv.id);
+      setActiveConvTitle(conv.title);
+      setMessages(Array.isArray(conv.messages) ? conv.messages : []);
+      if (conv.provider && PROVIDER_META[conv.provider]) {
+        setProvider(conv.provider);
+        setModel(conv.model || PROVIDER_META[conv.provider].models[0]);
+        setCustomModelInput('');
+      }
+      if (conv.roleId && AI_ROLES.some((r) => r.id === conv.roleId)) {
+        setRoleId(conv.roleId as AiRoleId);
+      }
+      if (Array.isArray(conv.contextPaths) && conv.contextPaths.length > 0) {
+        setSelectedContext(conv.contextPaths);
+      }
     } catch (err) {
       setError((err as Error).message);
     }
   };
 
-  const handleSend = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const prompt = input.trim();
-    if (!prompt || sending) return;
+  const handleNewConversation = () => {
+    setActiveConvId('');
+    setActiveConvTitle('');
+    setMessages([]);
     setError('');
-    const userMsg: ChatMessage = {
-      id: `u-${Date.now()}`,
-      role: 'user',
-      content: prompt,
-    };
-    const nextHistory = [...messages, userMsg];
-    setMessages(nextHistory);
-    setInput('');
-    setSending(true);
+    setRetryPayload(null);
+  };
 
+  const handleRenameConversation = async () => {
+    if (!renamingConv) return;
+    const clean = renamingConv.value.trim();
+    const { id } = renamingConv;
+    setRenamingConv(null);
+    if (!clean) return;
+    try {
+      const updated = await api.updateAiConversation(projectId, id, { title: clean });
+      if (activeConvId === id) setActiveConvTitle(updated.title);
+      await refreshConversations();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const handleDeleteConversation = async (convId: string) => {
+    try {
+      await api.deleteAiConversation(projectId, convId);
+      if (activeConvId === convId) {
+        handleNewConversation();
+      }
+      await refreshConversations();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const handleRunProposalCmd = (msgId: string, prop: AiCmdProposal) => {
+    if (vpsMode) {
+      setError('Local shell command execution is disabled in VPS mode for security.');
+      return;
+    }
+    const destructive = isDestructiveCommand(prop.command);
+    setPendingCmdConfirm({
+      command: prop.command,
+      destructive,
+      onConfirm: async () => {
+        try {
+          const output = await api.runCommand(projectId, prop.command);
+          updateProposal(msgId, prop.id, (p) =>
+            p.type === 'cmd' ? { ...p, status: 'ran', output } : p
+          );
+        } catch (err) {
+          setError((err as Error).message);
+        }
+      },
+    });
+  };
+
+  const sendHistoryToAi = async (historyToSend: ChatMessage[]) => {
+    setError('');
+    setRetryPayload(null);
+    setSending(true);
     try {
       const activeRole = AI_ROLES.find((r) => r.id === roleId);
       const res = await api.aiChat(projectId, {
         provider,
         model: effectiveModel,
-        messages: nextHistory.map((m) => ({ role: m.role, content: m.content })),
+        messages: historyToSend.map((m) => ({ role: m.role, content: m.content })),
         contextPaths: activeContext,
         rolePrompt: activeRole?.prompt || undefined,
       });
@@ -469,26 +634,61 @@ export function AiHub({
         model: effectiveModel,
         proposals: res.proposals.map((p) => ({ ...p, status: 'pending' })),
       };
-      setMessages((prev) => [...prev, assistantMsg]);
+      const completed = [...historyToSend, assistantMsg];
+      setMessages(completed);
+      await persistConversation(completed);
     } catch (err) {
       setError((err as Error).message);
+      setRetryPayload(historyToSend);
     } finally {
       setSending(false);
     }
   };
 
-  const handleRunManualCmd = async (e: React.FormEvent) => {
+  const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!manualCmd.trim() || runningManualCmd) return;
-    setRunningManualCmd(true);
-    try {
-      const res = await api.runCommand(projectId, manualCmd.trim());
-      setManualCmdOut(res);
-    } catch (err) {
-      setManualCmdOut({ ok: false, exitCode: 1, stdout: '', stderr: (err as Error).message });
-    } finally {
-      setRunningManualCmd(false);
+    const prompt = input.trim();
+    if (!prompt || sending) return;
+    const userMsg: ChatMessage = {
+      id: `u-${Date.now()}`,
+      role: 'user',
+      content: prompt,
+    };
+    const nextHistory = [...messages, userMsg];
+    setMessages(nextHistory);
+    setInput('');
+    await sendHistoryToAi(nextHistory);
+  };
+
+  const handleRunManualCmd = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (vpsMode) {
+      setManualCmdOut({
+        ok: false,
+        exitCode: 403,
+        stdout: '',
+        stderr: 'Local shell command execution is disabled in VPS mode for security.',
+      });
+      return;
     }
+    const cmd = manualCmd.trim();
+    if (!cmd || runningManualCmd) return;
+    const destructive = isDestructiveCommand(cmd);
+    setPendingCmdConfirm({
+      command: cmd,
+      destructive,
+      onConfirm: async () => {
+        setRunningManualCmd(true);
+        try {
+          const res = await api.runCommand(projectId, cmd);
+          setManualCmdOut(res);
+        } catch (err) {
+          setManualCmdOut({ ok: false, exitCode: 1, stdout: '', stderr: (err as Error).message });
+        } finally {
+          setRunningManualCmd(false);
+        }
+      },
+    });
   };
 
   return (
@@ -508,25 +708,58 @@ export function AiHub({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={`btn sm ${showConversations ? 'primary' : 'ghost'}`}
+            aria-label="Toggle conversation history"
+            title="Toggle conversation history"
+            onClick={() => setShowConversations((v) => !v)}
+          >
+            <MessageSquare size={13} /> Chats ({conversations.length})
+          </button>
+          <button
+            type="button"
+            className="btn sm"
+            title="Start a new conversation"
+            onClick={handleNewConversation}
+          >
+            <MessageSquarePlus size={13} /> New
+          </button>
           <select
             className="select"
-            style={{ padding: '5px 8px', fontSize: 12, width: 185 }}
+            aria-label="Select AI model"
+            style={{ padding: '5px 8px', fontSize: 12, width: 195 }}
             value={model}
             onChange={(e) => {
               setModel(e.target.value);
               setCustomModelInput('');
             }}
           >
-            {providerInfo.models.map((m) => (
+            {providerModels.map((m) => (
               <option key={m} value={m}>
                 {m}
               </option>
             ))}
           </select>
+          <button
+            type="button"
+            className="btn ghost sm"
+            aria-label="Refresh available models"
+            title={
+              modelDiscoverySource === 'live'
+                ? 'Live models discovered from provider (click to refresh)'
+                : 'Using fallback model list (click to retry discovery)'
+            }
+            disabled={loadingModels}
+            onClick={() => void fetchModelsForProvider(provider, true)}
+          >
+            <RefreshCw size={12} />
+          </button>
           {providerInfo.supportsCustomModel && (
             <input
               className="input"
-              style={{ padding: '5px 8px', fontSize: 12, width: 175 }}
+              aria-label="Custom model ID"
+              style={{ padding: '5px 8px', fontSize: 12, width: 165 }}
               placeholder="Or custom model..."
               value={customModelInput}
               onChange={(e) => setCustomModelInput(e.target.value)}
@@ -539,14 +772,17 @@ export function AiHub({
                 ? envStatus?.OLLAMA_BASE_URL?.isSet
                   ? 'Ollama Ready'
                   : 'Local Ollama'
+                : modelDiscoverySource === 'live'
+                ? 'Connected · Live'
                 : 'Connected'}
             </span>
           ) : (
-            <button className="btn sm" style={{ color: 'var(--amber)' }} onClick={onOpenSettings}>
+            <button type="button" className="btn sm" style={{ color: 'var(--amber)' }} onClick={onOpenSettings}>
               <KeyRound size={12} /> Configure
             </button>
           )}
           <button
+            type="button"
             className={`btn sm ${isCurrentPinned ? 'primary' : 'ghost'}`}
             title={
               isCurrentPinned
@@ -558,7 +794,9 @@ export function AiHub({
             <Pin size={12} /> {isCurrentPinned ? 'Pinned' : 'Pin'}
           </button>
           <button
+            type="button"
             className={`btn sm ${showSnapshots ? 'primary' : 'ghost'}`}
+            aria-label="AI Edit Snapshots and Rollback"
             title="AI Edit Snapshots & Rollback"
             onClick={() => {
               setShowSnapshots((v) => !v);
@@ -567,20 +805,137 @@ export function AiHub({
           >
             <History size={13} /> {snapshots.length > 0 ? snapshots.length : ''}
           </button>
-          <button
-            className={`btn sm ${showCmdBar ? 'primary' : 'ghost'}`}
-            title="Local command runner"
-            onClick={() => setShowCmdBar((v) => !v)}
-          >
-            <Terminal size={13} />
-          </button>
+          {!vpsMode && (
+            <button
+              type="button"
+              className={`btn sm ${showCmdBar ? 'primary' : 'ghost'}`}
+              aria-label="Local command runner"
+              title="Local command runner"
+              onClick={() => setShowCmdBar((v) => !v)}
+            >
+              <Terminal size={13} />
+            </button>
+          )}
           {messages.length > 0 && (
-            <button className="btn ghost sm" title="Clear chat" onClick={() => setMessages([])}>
+            <button
+              type="button"
+              className="btn ghost sm"
+              aria-label="Clear current chat"
+              title="Clear chat"
+              onClick={handleNewConversation}
+            >
               <Trash2 size={13} />
             </button>
           )}
         </div>
       </div>
+
+      {showConversations && (
+        <div className="panel-box ai-conv-strip" style={{ padding: 10, gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <strong style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+              Saved Conversations ({conversations.length})
+            </strong>
+            <button type="button" className="btn ghost sm" onClick={handleNewConversation}>
+              <MessageSquarePlus size={12} /> New Thread
+            </button>
+          </div>
+          {conversations.length === 0 ? (
+            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              Conversations are automatically saved per project in <code>.studiolite/ai-chats/</code>.
+            </div>
+          ) : (
+            <div style={{ display: 'flex', gap: 8, overflowX: 'auto', paddingBottom: 4 }}>
+              {conversations.map((c) => {
+                const isActive = c.id === activeConvId;
+                return (
+                  <div
+                    key={c.id}
+                    style={{
+                      minWidth: 210,
+                      maxWidth: 260,
+                      flexShrink: 0,
+                      padding: '7px 10px',
+                      borderRadius: 8,
+                      border: `1px solid ${isActive ? 'var(--accent)' : 'var(--border)'}`,
+                      background: isActive ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 4,
+                      cursor: 'pointer',
+                    }}
+                    onClick={() => void handleOpenConversation(c.id)}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      {renamingConv?.id === c.id ? (
+                        <input
+                          className="input"
+                          style={{ padding: '2px 6px', fontSize: 12 }}
+                          value={renamingConv.value}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => setRenamingConv({ id: c.id, value: e.target.value })}
+                          onBlur={() => void handleRenameConversation()}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') void handleRenameConversation();
+                            if (e.key === 'Escape') setRenamingConv(null);
+                          }}
+                          autoFocus
+                        />
+                      ) : (
+                        <span
+                          style={{
+                            fontSize: 12.5,
+                            fontWeight: 600,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {c.title}
+                        </span>
+                      )}
+                      <div style={{ display: 'flex', gap: 2, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn ghost sm"
+                          aria-label={`Rename ${c.title}`}
+                          style={{ padding: 2 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setRenamingConv({ id: c.id, value: c.title });
+                          }}
+                        >
+                          <Pencil size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn ghost danger sm"
+                          aria-label={`Delete ${c.title}`}
+                          style={{ padding: 2 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDeleteConversation(c.id);
+                          }}
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                    </div>
+                    <div style={{ fontSize: 10.5, color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {PROVIDER_META[c.provider]?.label || c.provider} · {c.model || 'default'}
+                      </span>
+                      <span style={{ flexShrink: 0 }}>
+                        {new Date(c.updatedAt).toLocaleDateString([], { month: 'short', day: 'numeric' })}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
         <span style={{ fontSize: 11.5, color: 'var(--text-muted)', marginRight: 2 }}>Role:</span>
@@ -635,21 +990,46 @@ export function AiHub({
       </div>
 
       {showContextPicker && (
-        <div className="ai-context-picker">
-          {allFiles.length === 0 ? (
-            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>No files in project.</div>
-          ) : (
-            allFiles.slice(0, 60).map((f) => (
-              <label key={f} className="context-item">
-                <input
-                  type="checkbox"
-                  checked={activeContext.includes(f)}
-                  onChange={() => toggleContext(f)}
-                />
-                <span>{f}</span>
-              </label>
-            ))
-          )}
+        <div className="panel-box" style={{ padding: 10, gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <input
+              className="input"
+              aria-label="Filter project context files"
+              style={{ flex: 1, minWidth: 160, padding: '4px 8px', fontSize: 12 }}
+              placeholder="Filter files..."
+              value={contextFilter}
+              onChange={(e) => setContextFilter(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn ghost sm"
+              onClick={() => setSelectedContext(['GDD.md', 'PROJECT_STATE.md'].filter((f) => allFiles.includes(f)))}
+            >
+              Core Docs
+            </button>
+            <button type="button" className="btn ghost sm" onClick={() => setSelectedContext([])}>
+              Clear All
+            </button>
+          </div>
+          <div className="ai-context-picker" style={{ border: 'none', padding: 0, background: 'transparent' }}>
+            {allFiles.length === 0 ? (
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>No files in project.</div>
+            ) : (
+              allFiles
+                .filter((f) => !contextFilter.trim() || f.toLowerCase().includes(contextFilter.trim().toLowerCase()))
+                .slice(0, 60)
+                .map((f) => (
+                  <label key={f} className="context-item">
+                    <input
+                      type="checkbox"
+                      checked={activeContext.includes(f)}
+                      onChange={() => toggleContext(f)}
+                    />
+                    <span>{f}</span>
+                  </label>
+                ))
+            )}
+          </div>
         </div>
       )}
 
@@ -885,7 +1265,21 @@ export function AiHub({
           </div>
         ))}
 
-        {error && <div className="error-banner">{error}</div>}
+        {error && (
+          <div className="error-banner" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+            <span>{error}</span>
+            {retryPayload && (
+              <button
+                type="button"
+                className="btn sm"
+                disabled={sending}
+                onClick={() => void sendHistoryToAi(retryPayload)}
+              >
+                <RefreshCw size={12} /> Retry
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       <form className="ai-input-bar" onSubmit={handleSend}>
@@ -907,6 +1301,56 @@ export function AiHub({
           <Send size={14} /> {sending ? '...' : 'Send'}
         </button>
       </form>
+
+      {pendingCmdConfirm && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cmd-confirm-title"
+          onClick={() => setPendingCmdConfirm(null)}
+        >
+          <div className="modal-card" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
+            <h2 id="cmd-confirm-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {pendingCmdConfirm.destructive ? (
+                <AlertTriangle size={18} style={{ color: 'var(--red)' }} />
+              ) : (
+                <Terminal size={18} style={{ color: 'var(--accent)' }} />
+              )}
+              {pendingCmdConfirm.destructive ? 'Destructive Command Warning' : 'Confirm Local Command'}
+            </h2>
+            <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
+              {pendingCmdConfirm.destructive
+                ? 'This command matches a potentially destructive pattern and may delete or overwrite files in your project folder. Review it carefully before executing.'
+                : 'Review the exact shell command before running it inside your project directory:'}
+            </p>
+            <pre className="git-output" style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+              {pendingCmdConfirm.command}
+            </pre>
+            <div className="modal-actions">
+              <button type="button" className="btn" onClick={() => setPendingCmdConfirm(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className={`btn ${pendingCmdConfirm.destructive ? 'danger' : 'primary'}`}
+                style={
+                  pendingCmdConfirm.destructive
+                    ? { background: 'var(--red)', color: '#fff', borderColor: 'transparent' }
+                    : undefined
+                }
+                onClick={async () => {
+                  const fn = pendingCmdConfirm.onConfirm;
+                  setPendingCmdConfirm(null);
+                  await fn();
+                }}
+              >
+                <Play size={13} /> {pendingCmdConfirm.destructive ? 'I Understand — Run Anyway' : 'Run Command'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

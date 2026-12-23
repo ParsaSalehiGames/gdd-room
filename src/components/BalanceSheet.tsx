@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Table2,
   Plus,
@@ -14,12 +14,20 @@ import {
   Copy,
   GitCompare,
   AlertTriangle,
+  Check,
+  RefreshCw,
 } from 'lucide-react';
 import type { BalanceData, BalanceTable } from '../types';
+import type { SaveStatus } from '../hooks/useBalanceQueue';
 
 interface Props {
   data: BalanceData;
-  onSave: (next: BalanceData) => Promise<void>;
+  saveStatus?: SaveStatus;
+  saveError?: string;
+  lastSavedAt?: string;
+  onSave: (next: BalanceData, opts?: { immediate?: boolean }) => Promise<void>;
+  onFlush?: () => Promise<void>;
+  onRetrySave?: () => Promise<void>;
 }
 
 interface PendingDelete {
@@ -78,7 +86,15 @@ function parseCsvText(raw: string): { columns: string[]; rows: Array<Record<stri
   return { columns, rows };
 }
 
-export function BalanceSheet({ data, onSave }: Props) {
+export function BalanceSheet({
+  data,
+  saveStatus = 'idle',
+  saveError = '',
+  lastSavedAt = '',
+  onSave,
+  onFlush,
+  onRetrySave,
+}: Props) {
   const [activeId, setActiveId] = useState<string>(data.tables[0]?.id || '');
   const [newTableName, setNewTableName] = useState('');
   const [addingTable, setAddingTable] = useState(false);
@@ -104,6 +120,21 @@ export function BalanceSheet({ data, onSave }: Props) {
 
   const activeTable = data.tables.find((t) => t.id === activeId) || data.tables[0];
   const activeBaseline = activeTable ? baselines[activeTable.id] || null : null;
+
+  useEffect(() => {
+    if (!pendingDelete) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPendingDelete(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [pendingDelete]);
+
+  useEffect(() => {
+    return () => {
+      void onFlush?.();
+    };
+  }, [onFlush]);
 
   const saveBaseline = () => {
     if (!activeTable) return;
@@ -131,8 +162,8 @@ export function BalanceSheet({ data, onSave }: Props) {
   const rangeWarnings = useMemo(() => {
     const flagged = new Map<string, string>();
     if (!activeTable) return flagged;
-    const nonNegRe = /\b(hp|health|damage|dmg|dps|speed|cost|price|cooldown|cd|armor|defense|mana|stamina|weight|xp|level)\b/i;
-    const pctRe = /\b(chance|rate|drop|crit|percent|%)\b/i;
+    const nonNegRe = /(^|[\s_-])(hp|health|damage|dmg|dps|speed|cost|price|cooldown|cd|armor|defense|mana|stamina|weight|xp|level)($|[\s_-])/i;
+    const pctRe = /(chance|rate|drop|crit|percent|%)/i;
     activeTable.rows.forEach((row, rIdx) => {
       for (const col of activeTable.columns) {
         const raw = String(row[col] || '').trim();
@@ -167,7 +198,7 @@ export function BalanceSheet({ data, onSave }: Props) {
     const next: BalanceData = {
       tables: data.tables.map((t) => (t.id === activeTable.id ? updater(t) : t)),
     };
-    await onSave(next);
+    await onSave(next, { immediate: true });
   };
 
   const handleImportCsv = (file?: File) => {
@@ -184,7 +215,7 @@ export function BalanceSheet({ data, onSave }: Props) {
         rows,
       };
       setActiveId(tbl.id);
-      await onSave({ tables: [...data.tables, tbl] });
+      await onSave({ tables: [...data.tables, tbl] }, { immediate: true });
       if (csvInputRef.current) csvInputRef.current.value = '';
     };
     reader.readAsText(file, 'utf-8');
@@ -203,7 +234,7 @@ export function BalanceSheet({ data, onSave }: Props) {
     setNewTableName('');
     setAddingTable(false);
     setActiveId(tbl.id);
-    await onSave({ tables: [...data.tables, tbl] });
+    await onSave({ tables: [...data.tables, tbl] }, { immediate: true });
   };
 
   const requestDeleteTable = (tbl: BalanceTable) => {
@@ -213,7 +244,7 @@ export function BalanceSheet({ data, onSave }: Props) {
       onConfirm: async () => {
         const nextTables = data.tables.filter((t) => t.id !== tbl.id);
         if (activeId === tbl.id) setActiveId(nextTables[0]?.id || '');
-        await onSave({ tables: nextTables });
+        await onSave({ tables: nextTables }, { immediate: true });
       },
     });
   };
@@ -227,7 +258,7 @@ export function BalanceSheet({ data, onSave }: Props) {
     const [moved] = next.splice(dragSheetIdx, 1);
     next.splice(targetIdx, 0, moved);
     setDragSheetIdx(null);
-    await onSave({ tables: next });
+    await onSave({ tables: next }, { immediate: true });
   };
 
   const handleAddColumn = async (e: React.FormEvent) => {
@@ -306,7 +337,7 @@ export function BalanceSheet({ data, onSave }: Props) {
           : t
       ),
     };
-    onSave(next);
+    void onSave(next, { immediate: false });
   };
 
   const handleSortColumn = async (col: string) => {
@@ -340,9 +371,12 @@ export function BalanceSheet({ data, onSave }: Props) {
     const { id } = renamingSheet;
     setRenamingSheet(null);
     if (!clean) return;
-    await onSave({
-      tables: data.tables.map((t) => (t.id === id ? { ...t, name: clean } : t)),
-    });
+    await onSave(
+      {
+        tables: data.tables.map((t) => (t.id === id ? { ...t, name: clean } : t)),
+      },
+      { immediate: true }
+    );
   };
 
   const commitColRename = async () => {
@@ -389,6 +423,24 @@ export function BalanceSheet({ data, onSave }: Props) {
           </span>
           Balance Sheet
           <span className="badge">BALANCE.json</span>
+          {saveStatus === 'saving' && <span className="badge blue">Saving...</span>}
+          {saveStatus === 'unsaved' && <span className="badge amber">Unsaved</span>}
+          {saveStatus === 'saved' && (
+            <span className="badge green">
+              <Check size={11} /> {lastSavedAt ? `Saved ${lastSavedAt}` : 'Saved'}
+            </span>
+          )}
+          {saveStatus === 'error' && (
+            <button
+              type="button"
+              className="badge red"
+              style={{ cursor: 'pointer' }}
+              title={saveError || 'Failed to save Balance Sheet'}
+              onClick={() => void onRetrySave?.()}
+            >
+              <RefreshCw size={11} /> Save failed — Retry
+            </button>
+          )}
           {rangeWarnings.size > 0 && (
             <span
               className="badge amber"
@@ -501,6 +553,7 @@ export function BalanceSheet({ data, onSave }: Props) {
                 onDragEnd={() => setDragSheetIdx(null)}
                 className={`pill-filter ${activeTable?.id === t.id ? 'active' : ''}`}
                 onClick={() => {
+                  void onFlush?.();
                   setActiveId(t.id);
                   setSortState(null);
                 }}
@@ -780,9 +833,15 @@ export function BalanceSheet({ data, onSave }: Props) {
 
       {/* Double-Confirmation Delete Modal */}
       {pendingDelete && (
-        <div className="modal-backdrop" onClick={() => setPendingDelete(null)}>
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="balance-delete-title"
+          onClick={() => setPendingDelete(null)}
+        >
           <div className="modal-card" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()}>
-            <h2>Confirm Delete</h2>
+            <h2 id="balance-delete-title">Confirm Delete</h2>
             <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-secondary)' }}>
               {pendingDelete.label}
             </p>

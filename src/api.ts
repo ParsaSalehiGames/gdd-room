@@ -1,4 +1,7 @@
 import type {
+  AiConversation,
+  AiConversationSummary,
+  AiModelDiscoveryResult,
   AiProposal,
   AiProvider,
   AntigravityConversation,
@@ -19,6 +22,7 @@ import type {
   GitSummary,
   IdeaItem,
   PlaytestData,
+  ProjectDoctorReport,
   ProjectMeta,
   ProjectSummary,
   ProjectVisibility,
@@ -103,6 +107,7 @@ export const api = {
 
   getProjectSummary: (id: string) => request<ProjectSummary>(`/api/projects/${id}/summary`),
   getTraceability: (id: string) => request<TraceabilityReport>(`/api/projects/${id}/traceability`),
+  getProjectDoctor: (id: string) => request<ProjectDoctorReport>(`/api/projects/${id}/doctor`),
   getFileTree: (id: string) => request<FileNode[]>(`/api/projects/${id}/tree`),
   readFile: (id: string, filePath: string) =>
     request<{ path: string; content: string; revision?: string }>(
@@ -153,6 +158,57 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ name, create }),
     }),
+
+  listAiModels: (provider: AiProvider, refresh = false) =>
+    request<AiModelDiscoveryResult>(
+      `/api/ai/models?provider=${encodeURIComponent(provider)}${refresh ? '&refresh=1' : ''}`
+    ),
+
+  listAiConversations: (id: string) =>
+    request<AiConversationSummary[]>(`/api/projects/${id}/ai/conversations`),
+
+  getAiConversation: (id: string, convId: string) =>
+    request<AiConversation>(`/api/projects/${id}/ai/conversations/${encodeURIComponent(convId)}`),
+
+  saveAiConversation: (
+    id: string,
+    payload: {
+      id?: string;
+      title?: string;
+      provider: AiProvider;
+      model: string;
+      roleId?: string;
+      contextPaths?: string[];
+      messages: Array<{
+        id: string;
+        role: 'user' | 'assistant';
+        content: string;
+        provider?: AiProvider;
+        model?: string;
+        proposals?: AiProposal[];
+      }>;
+    }
+  ) =>
+    request<AiConversation>(`/api/projects/${id}/ai/conversations`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAiConversation: (
+    id: string,
+    convId: string,
+    updates: { title?: string; provider?: AiProvider; model?: string }
+  ) =>
+    request<AiConversation>(
+      `/api/projects/${id}/ai/conversations/${encodeURIComponent(convId)}`,
+      { method: 'PATCH', body: JSON.stringify(updates) }
+    ),
+
+  deleteAiConversation: (id: string, convId: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/api/projects/${id}/ai/conversations/${encodeURIComponent(convId)}`,
+      { method: 'DELETE' }
+    ),
 
   aiChat: (
     id: string,

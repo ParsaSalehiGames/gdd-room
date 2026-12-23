@@ -58,6 +58,9 @@ const child = spawn(process.execPath, ['server/index.mjs'], {
     ALLOW_PUBLIC_REGISTRATION: 'false',
     DATA_DIR: dataDir,
     WORKSPACES_ROOT: workspacesDir,
+    AI_RATE_LIMIT_USER_PER_MIN: '3',
+    AI_RATE_LIMIT_PROJECT_PER_MIN: '20',
+    AI_MAX_CONVERSATIONS_PER_USER: '2',
   },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
@@ -219,7 +222,127 @@ try {
     (await httpReq('DELETE', `/api/projects/${pid}`, { cookie: viewerLogin.cookie })).status,
     403
   );
-  ok('Viewer role enforced as read-only across write & manage endpoints');
+  assert.equal(
+    (
+      await httpReq('POST', `/api/projects/${pid}/ai/chat`, {
+        cookie: viewerLogin.cookie,
+        body: { provider: 'gemini', messages: [{ role: 'user', content: 'Hello' }] },
+      })
+    ).status,
+    403
+  );
+  assert.equal(
+    (
+      await httpReq('POST', `/api/projects/${pid}/ai/conversations`, {
+        cookie: viewerLogin.cookie,
+        body: { provider: 'gemini', model: 'gemini-3.5-flash-lite', messages: [] },
+      })
+    ).status,
+    403
+  );
+  ok('Viewer role enforced as read-only across write, manage, and AI endpoints');
+
+  // 6b. AI payload validation & per-user rate limiting (400 then 429)
+  const badAi = await httpReq('POST', `/api/projects/${pid}/ai/chat`, {
+    cookie: editorLogin.cookie,
+    body: { provider: 'not-a-provider', messages: [] },
+  });
+  assert.equal(badAi.status, 400);
+
+  const badAi2 = await httpReq('POST', `/api/projects/${pid}/ai/chat`, {
+    cookie: editorLogin.cookie,
+    body: { provider: 'gemini', messages: [{ role: 'user', content: '' }] },
+  });
+  assert.equal(badAi2.status, 400);
+
+  const badAi3 = await httpReq('POST', `/api/projects/${pid}/ai/chat`, {
+    cookie: editorLogin.cookie,
+    body: { provider: 'gemini', messages: [{ role: 'user', content: 'ok' }], contextPaths: new Array(25).fill('GDD.md') },
+  });
+  assert.equal(badAi3.status, 400);
+
+  // 4th request within 1 min for editor1 hits AI_RATE_LIMIT_USER_PER_MIN=3 -> 429
+  const rateLimitedAi = await httpReq('POST', `/api/projects/${pid}/ai/chat`, {
+    cookie: editorLogin.cookie,
+    body: { provider: 'gemini', messages: [{ role: 'user', content: 'rate limit test' }] },
+  });
+  assert.equal(rateLimitedAi.status, 429);
+  ok('AI payload validation (400) and per-user rate limiting (429) enforced');
+
+  // 6c. VPS AI conversation isolation between project members
+  const ownerConv = await httpReq('POST', `/api/projects/${pid}/ai/conversations`, {
+    cookie: ownerLogin.cookie,
+    body: {
+      provider: 'gemini',
+      model: 'gemini-3.5-flash-lite',
+      title: 'Owner Secret Thread',
+      messages: [{ id: 'm1', role: 'user', content: 'Private design notes' }],
+    },
+  });
+  assert.equal(ownerConv.status, 200);
+  const editorConvs = await httpReq('GET', `/api/projects/${pid}/ai/conversations`, {
+    cookie: editorLogin.cookie,
+  });
+  assert.equal(editorConvs.status, 200);
+  assert.equal(editorConvs.data.length, 0);
+  const editorSteal = await httpReq(
+    'GET',
+    `/api/projects/${pid}/ai/conversations/${ownerConv.data.id}`,
+    { cookie: editorLogin.cookie }
+  );
+  assert.equal(editorSteal.status, 404);
+  ok('VPS mode isolates private AI conversations per user');
+
+  // 6d. AI conversation storage limits via HTTP (400 validation, 413 size, 409 max per user)
+  const badTitleConv = await httpReq('POST', `/api/projects/${pid}/ai/conversations`, {
+    cookie: ownerLogin.cookie,
+    body: { provider: 'gemini', title: 'T'.repeat(120), messages: [] },
+  });
+  assert.equal(badTitleConv.status, 400);
+
+  const badPatchConv = await httpReq(
+    'PATCH',
+    `/api/projects/${pid}/ai/conversations/${ownerConv.data.id}`,
+    {
+      cookie: ownerLogin.cookie,
+      body: { title: 'T'.repeat(120) },
+    }
+  );
+  assert.equal(badPatchConv.status, 400);
+
+  const oversizedConv = await httpReq('POST', `/api/projects/${pid}/ai/conversations`, {
+    cookie: ownerLogin.cookie,
+    body: {
+      provider: 'gemini',
+      messages: Array.from({ length: 20 }, (_, i) => ({
+        id: `b-${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: 'A'.repeat(30000),
+      })),
+    },
+  });
+  assert.equal(oversizedConv.status, 413);
+
+  // Owner already has 1 conversation; 2nd succeeds, 3rd hits AI_MAX_CONVERSATIONS_PER_USER=2 -> 409
+  const ownerConv2 = await httpReq('POST', `/api/projects/${pid}/ai/conversations`, {
+    cookie: ownerLogin.cookie,
+    body: { provider: 'gemini', title: 'Owner Thread 2', messages: [] },
+  });
+  assert.equal(ownerConv2.status, 200);
+
+  const ownerConv3 = await httpReq('POST', `/api/projects/${pid}/ai/conversations`, {
+    cookie: ownerLogin.cookie,
+    body: { provider: 'gemini', title: 'Owner Thread 3', messages: [] },
+  });
+  assert.equal(ownerConv3.status, 409);
+
+  // Editor has separate per-user quota and can still save their own thread
+  const editorConv1 = await httpReq('POST', `/api/projects/${pid}/ai/conversations`, {
+    cookie: editorLogin.cookie,
+    body: { provider: 'gemini', title: 'Editor Thread 1', messages: [] },
+  });
+  assert.equal(editorConv1.status, 200);
+  ok('AI conversation storage limits (400/413/409) enforced per user without partial writes');
 
   // Editor can write, cannot manage members/visibility or delete project
   const editorRead = await httpReq('GET', `/api/projects/${pid}/file?path=GDD.md`, {
@@ -340,6 +463,21 @@ try {
     200
   );
   ok('Owner can update visibility and delete project');
+
+  // 11. Corrupted studio.users.json fails closed (503) and NEVER bootstraps a new admin
+  await fs.writeFile(path.join(dataDir, 'studio.users.json'), '{corrupted json!!!', 'utf8');
+  const corruptMe = await httpReq('GET', '/api/auth/me');
+  assert.equal(corruptMe.status, 503);
+  assert.equal(corruptMe.data.code, 'USERS_STORE_CORRUPT');
+  const corruptReg = await httpReq('POST', '/api/auth/register', {
+    body: { username: 'attacker', password: 'Password123!', displayName: 'Attacker' },
+  });
+  assert.equal(corruptReg.status, 503);
+  const corruptLogin = await httpReq('POST', '/api/auth/login', {
+    body: { username: 'admin1', password: 'Password123!' },
+  });
+  assert.equal(corruptLogin.status, 503);
+  ok('Corrupted studio.users.json fails closed (503) and refuses admin bootstrap');
 
   console.log(`\nAll ${passed} security & conflict integration tests passed.`);
 } catch (err) {

@@ -21,8 +21,23 @@ import {
   restoreTrashedAsset,
   deleteTrashedAssetPermanently,
   writeProjectFile,
+  readProjectFile,
   buildProjectTraceability,
+  runProjectDoctor,
+  writeProjectMeta,
+  writePlaytestData,
+  getGitSummary,
+  runGit,
 } from '../server/project.mjs';
+import {
+  saveAiConversation,
+  listAiConversations,
+  getAiConversation,
+  updateAiConversation,
+  deleteAiConversation,
+  validateAiChatPayload,
+  validateAiConversationPayload,
+} from '../server/ai.mjs';
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gdd-room-test-'));
 
@@ -131,6 +146,176 @@ try {
   assert.equal(lantern.moduleCount, 3);
   assert.ok(trace.concepts.some((c) => c.id === 'flood-gate'), 'Traceability detects [[Flood Gate]] wikilink');
   console.log('[OK]   Design-to-Production Traceability cross-module index');
+
+  // 9. Rapid consecutive Balance Sheet writes (no corruption / latest write preserved)
+  for (let i = 1; i <= 15; i += 1) {
+    await writeBalanceData(dir, {
+      tables: [
+        {
+          id: 't1',
+          name: 'Weapons',
+          columns: ['ID', 'Name', 'Damage', 'CritChance'],
+          rows: [
+            { ID: 'W1', Name: 'Blade', Damage: String(10 + i), CritChance: '25%' },
+          ],
+        },
+      ],
+    });
+  }
+  const latestBal = await readBalanceData(dir);
+  assert.equal(latestBal.tables[0].rows[0].Damage, '25');
+  console.log('[OK]   Rapid consecutive Balance Sheet writes preserve latest data cleanly');
+
+  // 10. External modification / revision conflict detection on GDD
+  const gddRead = await readProjectFile(dir, 'GDD.md');
+  await writeProjectFile(dir, 'GDD.md', '# GDD\n\nExternal disk edit\n');
+  await assert.rejects(
+    () => writeProjectFile(dir, 'GDD.md', '# GDD\n\nStale local edit\n', { baseRevision: gddRead.revision }),
+    (err) => err.code === 'CONFLICT' && err.status === 409 && err.currentContent.includes('External disk edit')
+  );
+  console.log('[OK]   External modification & revision conflict returns 409 with disk content');
+
+  // 11. AI Conversations persistence & user-scope isolation
+  const convA = await saveAiConversation(dir, 'user-alice', {
+    provider: 'gemini',
+    model: 'gemini-3.5-flash-lite',
+    roleId: 'designer',
+    messages: [{ id: 'm1', role: 'user', content: 'Design a stealth lantern mechanic' }],
+  });
+  const convB = await saveAiConversation(dir, 'user-bob', {
+    provider: 'openai',
+    model: 'gpt-4o-mini',
+    roleId: 'reviewer',
+    messages: [{ id: 'm2', role: 'user', content: 'Review my combat script' }],
+  });
+  const listA = await listAiConversations(dir, 'user-alice');
+  const listB = await listAiConversations(dir, 'user-bob');
+  assert.equal(listA.length, 1);
+  assert.equal(listA[0].id, convA.id);
+  assert.equal(listB.length, 1);
+  assert.equal(listB[0].id, convB.id);
+  await assert.rejects(() => getAiConversation(dir, 'user-bob', convA.id));
+  const renamedA = await updateAiConversation(dir, 'user-alice', convA.id, { title: 'Lantern Spec Thread' });
+  assert.equal(renamedA.title, 'Lantern Spec Thread');
+  const delA = await deleteAiConversation(dir, 'user-alice', convA.id);
+  assert.equal(delA.deleted, true);
+  assert.equal((await listAiConversations(dir, 'user-alice')).length, 0);
+  console.log('[OK]   AI conversation persistence CRUD & per-user isolation');
+
+  // 11b. AI conversation storage limits & validation (rejects invalid without partial writes)
+  assert.equal(validateAiConversationPayload({ title: 'a'.repeat(101) })?.status, 400);
+  assert.equal(validateAiConversationPayload({ title: '   ' }, { isUpdate: true })?.status, 400);
+  assert.equal(
+    validateAiConversationPayload({ contextPaths: new Array(21).fill('GDD.md') })?.status,
+    400
+  );
+  assert.equal(
+    validateAiConversationPayload({ contextPaths: ['a'.repeat(301)] })?.status,
+    400
+  );
+  assert.equal(
+    validateAiConversationPayload({
+      messages: [{ role: 'user', content: 'x'.repeat(32001) }],
+    })?.status,
+    400
+  );
+  // Oversized total JSON payload (>512KB) rejected with 413 without writing file
+  const bigMessages = Array.from({ length: 20 }, (_, i) => ({
+    id: `m-${i}`,
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    content: 'z'.repeat(30000),
+  }));
+  await assert.rejects(
+    () =>
+      saveAiConversation(dir, 'user-alice', {
+        provider: 'gemini',
+        model: 'gemini-3.5-flash-lite',
+        messages: bigMessages,
+      }),
+    (err) => err.status === 413
+  );
+  assert.equal((await listAiConversations(dir, 'user-alice')).length, 0, 'Oversized conversation must not partially write');
+  console.log('[OK]   AI conversation storage limits reject oversized/invalid payloads without partial writes');
+
+  // 12. AI payload validation rules
+  assert.ok(validateAiChatPayload({ provider: 'invalid', messages: [{ role: 'user', content: 'hi' }] }));
+  assert.ok(validateAiChatPayload({ provider: 'gemini', messages: [] }));
+  assert.ok(validateAiChatPayload({ provider: 'gemini', messages: [{ role: 'system', content: 'hack' }] }));
+  assert.ok(
+    validateAiChatPayload({
+      provider: 'gemini',
+      messages: [{ role: 'user', content: 'x'.repeat(33000) }],
+    })
+  );
+  assert.equal(
+    validateAiChatPayload({
+      provider: 'gemini',
+      model: 'gemini-3.5-flash-lite',
+      messages: [{ role: 'user', content: 'hello' }],
+      contextPaths: ['GDD.md'],
+    }),
+    null
+  );
+  console.log('[OK]   AI payload validation rejects malformed/oversized inputs');
+
+  // 13. Project Doctor real diagnostics (TBDs, overdue sprint, broken asset, dialogue, balance, bugs)
+  await writeProjectFile(
+    dir,
+    'GDD.md',
+    '# My Game\n\n## Core Gameplay Loop\nExplore and survive. TODO: add boss.\n\n## Mechanics\nTBD movement.\n'
+  );
+  await writeProjectMeta(dir, {
+    coverImage: 'assets/concept-art/missing-cover.png',
+    sprint: { name: 'Sprint 1', goal: 'Greybox', startDate: '2025-01-01', endDate: '2025-01-15' },
+  });
+  await writeDialogueData(dir, {
+    graphs: [
+      {
+        id: 'g1',
+        name: 'Broken Graph',
+        startNodeId: 'n1',
+        nodes: [
+          { id: 'n1', speaker: 'NPC', text: 'Hello', x: 0, y: 0, tag: '', choices: [{ id: 'c1', label: 'Go', nextNodeId: 'missing-node', condition: '' }] },
+          { id: 'n-orphan', speaker: 'Ghost', text: '', x: 100, y: 100, tag: '', choices: [] },
+        ],
+      },
+    ],
+  });
+  await writeBalanceData(dir, {
+    tables: [
+      {
+        id: 't-bad',
+        name: 'Enemies',
+        columns: ['ID', 'HP', 'DropRate'],
+        rows: [
+          { ID: 'E1', HP: '-50', DropRate: '150%' },
+          { ID: 'E1', HP: '20', DropRate: '10%' },
+        ],
+      },
+    ],
+  });
+  await writePlaytestData(dir, {
+    totalSeconds: 120,
+    builds: [],
+    bugs: [{ id: 'b1', title: 'Crash on load', severity: 'Critical', status: 'Open', build: '0.1', notes: '', image: '', date: '2026-01-01' }],
+    checklist: [],
+  });
+  const doctor = await runProjectDoctor(dir);
+  assert.ok(doctor.summary.tbdCount >= 2, 'Doctor detects TBD/TODO items');
+  assert.equal(doctor.summary.brokenAssetCount, 1, 'Doctor detects broken asset reference');
+  assert.ok(doctor.summary.dialogueIssueCount >= 2, 'Doctor detects dialogue broken link & orphan/empty');
+  assert.ok(doctor.summary.balanceWarningCount >= 3, 'Doctor detects negative HP, >100% rate, duplicate ID');
+  assert.equal(doctor.summary.openBugCount, 1, 'Doctor detects open critical bug');
+  assert.ok(doctor.findings.some((f) => f.id === 'sprint-status' && f.status === 'fail'), 'Doctor detects overdue sprint');
+  console.log('[OK]   Project Doctor detects GDD TBDs, overdue sprint, broken assets, dialogue, balance, and bugs');
+
+  // 14. Git operations regression
+  const gitInitRes = await runGit(dir, ['init']);
+  assert.equal(gitInitRes.ok, true);
+  const gitSummary = await getGitSummary(dir);
+  assert.equal(gitSummary.isRepo, true);
+  assert.ok(gitSummary.dirtyCount > 0);
+  console.log('[OK]   Git init and summary regression');
 
   console.log('\nAll core safety regression tests passed.');
 } finally {

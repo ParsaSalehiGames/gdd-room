@@ -7,8 +7,8 @@
   --border: rgba(255, 255, 245, 0.07);
   --border-strong: rgba(255, 255, 245, 0.14);
   --text-primary: #f3f2ed;
-  --text-secondary: #a7a59d;
-  --text-muted: #6c6b64;
+  --text-secondary: #b5b3aa;
+  --text-muted: #8a887f;
   --accent: #e86f3a;
   --accent-hover: #d45e2b;
   --accent-soft: rgba(232, 111, 58, 0.14);
@@ -1499,9 +1499,78 @@ button {
 }
 
 *::-webkit-scrollbar {
-  width: 0;
-  height: 0;
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* Accessibility: visible keyboard focus rings */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.doctor-findings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 10px;
+}
+
+.mobile-topbar {
   display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.sidebar-backdrop {
+  display: none;
+}
+
+.workspace-loading-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 20px;
+  font-size: 12.5px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.workspace-error-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 20px;
+  font-size: 12.5px;
+  background: var(--red-soft);
+  border-bottom: 1px solid rgba(248, 113, 113, 0.35);
+  color: var(--text-primary);
+  flex-wrap: wrap;
 }
 
 /* 8 Additional Studio Themes (4 Dark + 4 Light) */
@@ -1653,4 +1722,156 @@ button {
 [data-theme='cream'] .badge.accent,
 [data-theme='sage'] .badge.accent {
   color: var(--accent);
+}
+
+/* ============================================================
+   Responsive Breakpoints (Large Desktop, Laptop, Tablet, Mobile)
+   ============================================================ */
+
+/* Large Desktop (>= 1440px) */
+@media (min-width: 1440px) {
+  .bento-page {
+    max-width: 1280px;
+  }
+  .dashboard {
+    max-width: 1380px;
+  }
+}
+
+/* Standard Laptop (1024px - 1279px) */
+@media (max-width: 1279px) {
+  .studio-layout {
+    grid-template-columns: 224px 1fr;
+  }
+  .bento-page {
+    padding: 22px 24px 32px;
+  }
+  .bento-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .bento-card.span-2 {
+    grid-column: span 2;
+  }
+}
+
+/* Tablet (<= 1023px): Collapsible drawer sidebar */
+@media (max-width: 1023px) {
+  .studio-layout {
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+  .mobile-topbar {
+    display: flex;
+  }
+  .studio-sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 268px;
+    max-width: 84vw;
+    z-index: 80;
+    transform: translateX(-105%);
+    transition: transform 0.2s ease;
+    box-shadow: 8px 0 32px rgba(0, 0, 0, 0.45);
+  }
+  .studio-sidebar.open {
+    transform: translateX(0);
+  }
+  .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    z-index: 75;
+  }
+  .main-stage {
+    flex: 1;
+    min-height: 0;
+  }
+  .editor-split {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr 1fr;
+  }
+  .md-preview {
+    border-left: none;
+    border-top: 1px solid var(--border);
+    padding: 20px 24px;
+  }
+  .code-editor {
+    padding: 18px 22px;
+  }
+  .page-wrap {
+    padding: 20px 20px;
+  }
+  .dashboard {
+    padding: 24px 20px;
+  }
+}
+
+/* Mobile (<= 767px) */
+@media (max-width: 767px) {
+  .topbar {
+    padding: 0 12px;
+  }
+  .dashboard {
+    padding: 18px 14px;
+  }
+  .projects-grid {
+    grid-template-columns: 1fr;
+  }
+  .bento-page {
+    padding: 14px 14px 28px;
+    gap: 14px;
+  }
+  .hero-banner {
+    padding: 16px;
+    min-height: 120px;
+  }
+  .bento-grid {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .bento-card.span-2 {
+    grid-column: span 1;
+  }
+  .doctor-findings-grid {
+    grid-template-columns: 1fr;
+  }
+  .editor-toolbar {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .page-wrap {
+    padding: 14px 12px;
+    gap: 14px;
+  }
+  .kanban-col {
+    width: 270px;
+  }
+  .ai-studio-wrap {
+    padding: 10px 12px;
+  }
+  .ai-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .ai-input-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .modal-card {
+    width: 94vw !important;
+    max-width: 94vw !important;
+    padding: 18px 16px;
+    max-height: 90vh;
+    overflow-y: auto;
+  }
+  .toast-float {
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    text-align: center;
+  }
 }

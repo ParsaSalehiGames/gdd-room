@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   FileText,
   Kanban,
@@ -24,9 +24,21 @@ import {
   ChevronRight,
   Settings,
   User,
+  Menu,
+  X,
+  AlertTriangle,
+  RefreshCw,
 } from 'lucide-react';
 import { api } from './api';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import {
+  DocumentConflictModal,
+  UnsavedChangesModal,
+} from './components/DocumentConflictModal';
+import { useThemeTypography } from './hooks/useThemeTypography';
+import { useUndoRedo } from './hooks/useUndoRedo';
+import { useBalanceQueue } from './hooks/useBalanceQueue';
+import { useDocumentManager } from './hooks/useDocumentManager';
 import type {
   AudioAsset,
   AuthState,
@@ -34,7 +46,6 @@ import type {
   BalanceData,
   BoardData,
   ConceptArtAsset,
-  CustomThemeConfig,
   DevlogEntry,
   DialogueData,
   EnvStatus,
@@ -46,29 +57,52 @@ import type {
   ProjectMeta,
   ProjectSummary,
   TaskBoard,
-  ThemeId,
-  TypographyConfig,
 } from './types';
 import { ProjectsDashboard } from './components/ProjectsDashboard';
 import { ProjectOverview } from './components/ProjectOverview';
-import { FileTree } from './components/FileTree';
-import { GddWorkspace } from './components/GddWorkspace';
-import { KanbanBoard } from './components/KanbanBoard';
-import { IdeasVault } from './components/IdeasVault';
-import { GitPanel } from './components/GitPanel';
 import { UnifiedSettingsModal, type SettingsTab } from './components/UnifiedSettingsModal';
 import { AuthModal } from './components/AuthModal';
-import { AiHub } from './components/AiHub';
-import { ConceptArtStudio } from './components/ConceptArtStudio';
 import { CommandPalette } from './components/CommandPalette';
-import { BalanceSheet } from './components/BalanceSheet';
-import { DevlogTimeline } from './components/DevlogTimeline';
 import { LightboxModal, type LightboxImage } from './components/LightboxModal';
-import { SfxBrowser } from './components/SfxBrowser';
-import { DialogueEditor } from './components/DialogueEditor';
-import { LevelBoard } from './components/LevelBoard';
-import { BalanceSimulator } from './components/BalanceSimulator';
-import { PlaytestTracker } from './components/PlaytestTracker';
+
+const FileTree = lazy(() => import('./components/FileTree').then((m) => ({ default: m.FileTree })));
+const GddWorkspace = lazy(() =>
+  import('./components/GddWorkspace').then((m) => ({ default: m.GddWorkspace }))
+);
+const KanbanBoard = lazy(() =>
+  import('./components/KanbanBoard').then((m) => ({ default: m.KanbanBoard }))
+);
+const IdeasVault = lazy(() =>
+  import('./components/IdeasVault').then((m) => ({ default: m.IdeasVault }))
+);
+const GitPanel = lazy(() => import('./components/GitPanel').then((m) => ({ default: m.GitPanel })));
+const AiHub = lazy(() => import('./components/AiHub').then((m) => ({ default: m.AiHub })));
+const ConceptArtStudio = lazy(() =>
+  import('./components/ConceptArtStudio').then((m) => ({ default: m.ConceptArtStudio }))
+);
+const BalanceSheet = lazy(() =>
+  import('./components/BalanceSheet').then((m) => ({ default: m.BalanceSheet }))
+);
+const DevlogTimeline = lazy(() =>
+  import('./components/DevlogTimeline').then((m) => ({ default: m.DevlogTimeline }))
+);
+const SfxBrowser = lazy(() =>
+  import('./components/SfxBrowser').then((m) => ({ default: m.SfxBrowser }))
+);
+const DialogueEditor = lazy(() =>
+  import('./components/DialogueEditor').then((m) => ({ default: m.DialogueEditor }))
+);
+const LevelBoard = lazy(() =>
+  import('./components/LevelBoard').then((m) => ({ default: m.LevelBoard }))
+);
+const BalanceSimulator = lazy(() =>
+  import('./components/BalanceSimulator').then((m) => ({ default: m.BalanceSimulator }))
+);
+const PlaytestTracker = lazy(() =>
+  import('./components/PlaytestTracker').then((m) => ({ default: m.PlaytestTracker }))
+);
+
+type NavGroupKey = 'create' | 'design' | 'produce' | 'validate' | 'ai';
 
 type WorkspaceView =
   | 'overview'
@@ -87,37 +121,65 @@ type WorkspaceView =
   | 'git'
   | 'ai';
 
-interface UndoEntry {
-  label: string;
-  coalesceKey?: string;
-  timestamp: number;
-  undo: () => Promise<void>;
-  redo: () => Promise<void>;
-}
+const DEFAULT_META_STATE: ProjectMeta = {
+  ideaCategories: ['Mechanic', 'Story', 'Art', 'Audio', 'Level'],
+  artCategories: ['Characters', 'Environments', 'Props', 'UI'],
+  sfxCategories: ['Footsteps', 'Monster', 'Foley', 'Impact', 'UI', 'Ambience'],
+  coverImage: '',
+  icon: '',
+  ideaImages: {},
+  taskImages: {},
+  assetCategories: {},
+  sfxTags: {},
+  taskAssignees: {},
+  sprint: { name: '', goal: '', startDate: '', endDate: '' },
+};
+
+const DEFAULT_GIT_STATE: GitSummary = {
+  isRepo: false,
+  branch: '',
+  remote: '',
+  dirtyCount: 0,
+  ahead: 0,
+  behind: 0,
+  changes: [],
+  branches: [],
+};
 
 export default function App() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [activeProject, setActiveProject] = useState<ProjectSummary | null>(null);
   const [view, setView] = useState<WorkspaceView>('overview');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('appearance');
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [showCmdK, setShowCmdK] = useState(false);
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<'design' | 'build' | 'ai', boolean>>(() => {
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [workspaceErrors, setWorkspaceErrors] = useState<string[]>([]);
+  const workspaceLoadIdRef = useRef(0);
+  const activeProjectIdRef = useRef<string | null>(null);
+  activeProjectIdRef.current = activeProject?.id || null;
+
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<NavGroupKey, boolean>>(() => {
     try {
-      const raw = localStorage.getItem('studiolite.sidebarGroups');
-      if (raw) return JSON.parse(raw) as Record<'design' | 'build' | 'ai', boolean>;
+      const raw = localStorage.getItem('studiolite.sidebarGroups.v2');
+      if (raw) return JSON.parse(raw) as Record<NavGroupKey, boolean>;
     } catch {
       // ignore
     }
-    return { design: false, build: false, ai: false };
+    return { create: false, design: false, produce: false, validate: false, ai: false };
   });
 
-  const toggleGroup = (key: 'design' | 'build' | 'ai') => {
+  const toggleGroup = (key: NavGroupKey) => {
     setCollapsedGroups((prev) => {
       const next = { ...prev, [key]: !prev[key] };
-      localStorage.setItem('studiolite.sidebarGroups', JSON.stringify(next));
+      try {
+        localStorage.setItem('studiolite.sidebarGroups.v2', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
       return next;
     });
   };
@@ -125,89 +187,13 @@ export default function App() {
   const openSettings = (tab: SettingsTab = 'appearance') => {
     setSettingsTab(tab);
     setShowSettings(true);
+    setSidebarOpen(false);
   };
   const [lightbox, setLightbox] = useState<{ images: LightboxImage[]; index: number } | null>(null);
   const [audioPreviewPath, setAudioPreviewPath] = useState('');
-  const [theme, setTheme] = useState<ThemeId>(() => {
-    const saved = localStorage.getItem('studiolite.theme') as ThemeId | null;
-    return saved || 'terracotta';
-  });
-  const [customTheme, setCustomTheme] = useState<CustomThemeConfig>(() => {
-    try {
-      const raw = localStorage.getItem('studiolite.customTheme');
-      if (raw) return JSON.parse(raw) as CustomThemeConfig;
-    } catch {
-      // ignore
-    }
-    return { base: 'light', accent: '#e86f3a' };
-  });
-  const [typography, setTypography] = useState<TypographyConfig>(() => {
-    try {
-      const raw = localStorage.getItem('studiolite.typography');
-      if (raw) return JSON.parse(raw) as TypographyConfig;
-    } catch {
-      // ignore
-    }
-    return {
-      fontFamily:
-        "'Plus Jakarta Sans', 'Vazirmatn', -apple-system, BlinkMacSystemFont, 'Segoe UI', Tahoma, sans-serif",
-      fontSize: 14,
-    };
-  });
+  const { theme, setTheme, customTheme, setCustomTheme, typography, setTypography } =
+    useThemeTypography();
   const [envStatus, setEnvStatus] = useState<EnvStatus | null>(null);
-
-  useEffect(() => {
-    const root = document.documentElement;
-    root.style.setProperty('--font-sans', typography.fontFamily);
-    document.body.style.fontSize = `${typography.fontSize}px`;
-    localStorage.setItem('studiolite.typography', JSON.stringify(typography));
-  }, [typography]);
-
-  useEffect(() => {
-    const root = document.documentElement;
-    if (theme === 'custom') {
-      root.dataset.theme = customTheme.base === 'light' ? 'snow' : 'terracotta';
-      root.style.setProperty('--accent', customTheme.accent);
-      root.style.setProperty('--accent-hover', customTheme.accent);
-      root.style.setProperty('--accent-soft', `${customTheme.accent}24`);
-    } else {
-      root.dataset.theme = theme;
-      root.style.removeProperty('--accent');
-      root.style.removeProperty('--accent-hover');
-      root.style.removeProperty('--accent-soft');
-    }
-    localStorage.setItem('studiolite.theme', theme);
-    localStorage.setItem('studiolite.customTheme', JSON.stringify(customTheme));
-
-    // Sync native Windows titlebar color with active StudioLite theme
-    const isLight =
-      ['light', 'snow', 'mint', 'lavender', 'peach', 'sky', 'cream', 'sage'].includes(theme) ||
-      (theme === 'custom' && customTheme.base === 'light');
-    const bgMap: Record<string, string> = {
-      terracotta: '#151513',
-      midnight: '#11131a',
-      emerald: '#101815',
-      amber: '#171510',
-      nord: '#1d2431',
-      rose: '#191216',
-      ocean: '#0d1724',
-      violet: '#151021',
-      light: '#eceae3',
-      snow: '#f1f5f9',
-      mint: '#e7f2ec',
-      lavender: '#edeaf7',
-      peach: '#f7ece2',
-      sky: '#e4f0fc',
-      cream: '#efe6d2',
-      sage: '#e6ece6',
-    };
-    const captionHex =
-      theme === 'custom' ? (customTheme.base === 'light' ? '#f1f5f9' : '#151513') : bgMap[theme] || '#151513';
-    const w = window as unknown as {
-      chrome?: { webview?: { postMessage: (msg: unknown) => void } };
-    };
-    w.chrome?.webview?.postMessage({ action: 'setWindowTheme', dark: !isLight, bgHex: captionHex });
-  }, [theme, customTheme]);
 
   useEffect(() => {
     const onCmdK = (e: KeyboardEvent) => {
@@ -220,28 +206,9 @@ export default function App() {
     return () => window.removeEventListener('keydown', onCmdK);
   }, []);
 
-  const [meta, setMeta] = useState<ProjectMeta>({
-    ideaCategories: ['Mechanic', 'Story', 'Art', 'Audio', 'Level'],
-    artCategories: ['Characters', 'Environments', 'Props', 'UI'],
-    sfxCategories: ['Footsteps', 'Monster', 'Foley', 'Impact', 'UI', 'Ambience'],
-    coverImage: '',
-    icon: '',
-    ideaImages: {},
-    taskImages: {},
-    assetCategories: {},
-    sfxTags: {},
-    taskAssignees: {},
-    sprint: { name: '', goal: '', startDate: '', endDate: '' },
-  });
+  const [meta, setMeta] = useState<ProjectMeta>(DEFAULT_META_STATE);
   const [stateSnippet, setStateSnippet] = useState('');
   const [tree, setTree] = useState<FileNode[]>([]);
-  const [activeFile, setActiveFile] = useState('');
-  const [fileContent, setFileContent] = useState('');
-  const [savedContent, setSavedContent] = useState('');
-  const [fileRevision, setFileRevision] = useState('');
-  const [savingFile, setSavingFile] = useState(false);
-  const [savedAt, setSavedAt] = useState('');
-
   const [board, setBoard] = useState<TaskBoard>({ columns: [] });
   const [ideas, setIdeas] = useState<IdeaItem[]>([]);
   const [assets, setAssets] = useState<ConceptArtAsset[]>([]);
@@ -250,92 +217,72 @@ export default function App() {
   const [sfxFiles, setSfxFiles] = useState<AudioAsset[]>([]);
   const [dialogue, setDialogue] = useState<DialogueData>({ graphs: [] });
   const [levelBoard, setLevelBoard] = useState<BoardData>({ items: [], links: [] });
-  const [playtest, setPlaytest] = useState<PlaytestData>({ totalSeconds: 0, builds: [], bugs: [], checklist: [] });
-  const lastMtimesRef = useRef<Record<string, number>>({});
-  const [git, setGit] = useState<GitSummary>({
-    isRepo: false,
-    branch: '',
-    remote: '',
-    dirtyCount: 0,
-    ahead: 0,
-    behind: 0,
-    changes: [],
-    branches: [],
+  const [playtest, setPlaytest] = useState<PlaytestData>({
+    totalSeconds: 0,
+    builds: [],
+    bugs: [],
+    checklist: [],
   });
+  const lastMtimesRef = useRef<Record<string, number>>({});
+  const [git, setGit] = useState<GitSummary>(DEFAULT_GIT_STATE);
   const [toast, setToast] = useState('');
-  const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
-  const [redoStack, setRedoStack] = useState<UndoEntry[]>([]);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const pushUndo = useCallback((entry: Omit<UndoEntry, 'timestamp'>) => {
-    const now = Date.now();
-    setUndoStack((prev) => {
-      const last = prev[prev.length - 1];
-      if (
-        entry.coalesceKey &&
-        last &&
-        last.coalesceKey === entry.coalesceKey &&
-        now - last.timestamp < 700
-      ) {
-        return [...prev.slice(0, -1), { ...last, redo: entry.redo, timestamp: now }];
-      }
-      return [...prev.slice(-49), { ...entry, timestamp: now }];
-    });
-    setRedoStack([]);
+  const flash = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setToast((cur) => (cur === msg ? '' : cur));
+    }, 2800);
   }, []);
 
-  const performUndo = useCallback(async () => {
-    if (undoStack.length === 0) return;
-    const entry = undoStack[undoStack.length - 1];
-    setUndoStack((prev) => prev.slice(0, -1));
-    await entry.undo();
-    setRedoStack((prev) => [...prev, entry]);
-    flash(`Undo: ${entry.label}`);
-  }, [undoStack]);
-
-  const performRedo = useCallback(async () => {
-    if (redoStack.length === 0) return;
-    const entry = redoStack[redoStack.length - 1];
-    setRedoStack((prev) => prev.slice(0, -1));
-    await entry.redo();
-    setUndoStack((prev) => [...prev, entry]);
-    flash(`Redo: ${entry.label}`);
-  }, [redoStack]);
-
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      const key = e.key.toLowerCase();
-      if (key !== 'z' && key !== 'y') return;
-
-      const el = document.activeElement as HTMLElement | null;
-      const isTextInput =
-        el &&
-        (el.tagName === 'TEXTAREA' ||
-          (el.tagName === 'INPUT' &&
-            !['checkbox', 'radio', 'button', 'submit', 'file'].includes((el as HTMLInputElement).type)) ||
-          el.isContentEditable);
-      if (isTextInput) return; // Let native browser Ctrl+Z handle text editing
-
-      if (key === 'z' && !e.shiftKey) {
-        if (undoStack.length > 0) {
-          e.preventDefault();
-          performUndo();
-        }
-      } else if ((key === 'z' && e.shiftKey) || key === 'y') {
-        if (redoStack.length > 0) {
-          e.preventDefault();
-          performRedo();
-        }
-      }
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [undoStack, redoStack, performUndo, performRedo]);
+  }, []);
 
-  const flash = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? '' : cur)), 2600);
-  };
+  const { undoStack, redoStack, pushUndo, performUndo, performRedo, clearHistory } =
+    useUndoRedo(flash);
+
+  const jumpToDocs = useCallback(() => {
+    setView('docs');
+    setSidebarOpen(false);
+  }, []);
+
+  const docManager = useDocumentManager({
+    projectId: activeProject?.id || null,
+    onTreeUpdated: setTree,
+    onGitUpdated: setGit,
+    onBoardUpdated: setBoard,
+    onIdeasUpdated: setIdeas,
+    onStateSnippetUpdated: setStateSnippet,
+    onJumpToDocs: jumpToDocs,
+    onNotify: flash,
+    pushUndo,
+  });
+
+  const balanceQueue = useBalanceQueue({
+    projectId: activeProject?.id || null,
+    onError: flash,
+  });
+
+  // Protect against accidental browser/tab close with unsaved GDD or Balance edits
+  useEffect(() => {
+    const hasUnsaved = docManager.isDirty || balanceQueue.hasPending;
+    if (!hasUnsaved) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [docManager.isDirty, balanceQueue.hasPending]);
+
+  const navigateView = useCallback((next: WorkspaceView) => {
+    setView(next);
+    setSidebarOpen(false);
+  }, []);
 
   const loadProjects = useCallback(async () => {
     const list = await api.listProjects();
@@ -387,81 +334,68 @@ export default function App() {
     }
   };
 
-  const openFile = useCallback(async (projectId: string, relPath: string, jumpToDocs = true) => {
-    try {
-      const res = await api.readFile(projectId, relPath);
-      setActiveFile(res.path);
-      setFileContent(res.content);
-      setSavedContent(res.content);
-      setFileRevision(res.revision || '');
-      setSavedAt('');
-      if (jumpToDocs) setView('docs');
-    } catch {
-      setActiveFile(relPath);
-      setFileContent(`# ${relPath.replace(/\.md$/i, '')}\n\n`);
-      setSavedContent('');
-      setSavedAt('');
-      if (jumpToDocs) setView('docs');
-    }
-  }, []);
+  const openFile = docManager.openFile;
 
   const loadWorkspace = useCallback(
     async (project: ProjectSummary) => {
+      const loadId = ++workspaceLoadIdRef.current;
+      await balanceQueue.flush();
+      balanceQueue.reset();
+      docManager.resetDocument();
       setActiveProject(project);
+      activeProjectIdRef.current = project.id;
       setView('overview');
-      setUndoStack([]);
-      setRedoStack([]);
+      setSidebarOpen(false);
+      clearHistory();
       lastMtimesRef.current = {};
-      const settled = await Promise.allSettled([
-        api.getFileTree(project.id),
-        api.getTasks(project.id),
-        api.getIdeas(project.id),
-        api.getGit(project.id),
-        api.listAssets(project.id),
-        api.getMeta(project.id),
-        api.getBalance(project.id),
-        api.getDevlog(project.id),
-        api.listSfx(project.id),
-        api.getDialogue(project.id),
-        api.getBoard(project.id),
-        api.getPlaytest(project.id),
-      ]);
-      const pick = <T,>(idx: number, fallback: T): T =>
-        settled[idx].status === 'fulfilled' ? (settled[idx] as PromiseFulfilledResult<T>).value : fallback;
+      setWorkspaceLoading(true);
+      setWorkspaceErrors([]);
+
+      const loaders: Array<{ label: string; promise: Promise<unknown> }> = [
+        { label: 'File Tree', promise: api.getFileTree(project.id) },
+        { label: 'Kanban Tasks', promise: api.getTasks(project.id) },
+        { label: 'Ideas Vault', promise: api.getIdeas(project.id) },
+        { label: 'Git Status', promise: api.getGit(project.id) },
+        { label: 'Concept Art', promise: api.listAssets(project.id) },
+        { label: 'Project Meta', promise: api.getMeta(project.id) },
+        { label: 'Balance Sheet', promise: api.getBalance(project.id) },
+        { label: 'Devlog', promise: api.getDevlog(project.id) },
+        { label: 'SFX Bank', promise: api.listSfx(project.id) },
+        { label: 'Dialogue Graph', promise: api.getDialogue(project.id) },
+        { label: 'Level Board', promise: api.getBoard(project.id) },
+        { label: 'Playtest Tracker', promise: api.getPlaytest(project.id) },
+      ];
+
+      const settled = await Promise.allSettled(loaders.map((l) => l.promise));
+      if (loadId !== workspaceLoadIdRef.current || activeProjectIdRef.current !== project.id) {
+        return; // Prevent stale async responses from overwriting a newer project
+      }
+
+      const failedLabels: string[] = [];
+      const pick = <T,>(idx: number, fallback: T): T => {
+        const res = settled[idx];
+        if (res.status === 'fulfilled') return res.value as T;
+        failedLabels.push(`${loaders[idx].label}: ${(res.reason as Error)?.message || 'Failed to load'}`);
+        return fallback;
+      };
 
       const nextTree = pick<FileNode[]>(0, []);
       const nextBoard = pick<TaskBoard>(1, { columns: [] });
       const nextIdeas = pick<IdeaItem[]>(2, []);
-      const nextGit = pick<GitSummary>(3, {
-        isRepo: false,
-        branch: '',
-        remote: '',
-        dirtyCount: 0,
-        ahead: 0,
-        behind: 0,
-        changes: [],
-        branches: [],
-      });
+      const nextGit = pick<GitSummary>(3, DEFAULT_GIT_STATE);
       const nextAssets = pick<ConceptArtAsset[]>(4, []);
-      const nextMeta = pick<ProjectMeta>(5, {
-        ideaCategories: ['Mechanic', 'Story', 'Art', 'Audio', 'Level'],
-        artCategories: ['Characters', 'Environments', 'Props', 'UI'],
-        sfxCategories: ['Footsteps', 'Monster', 'Foley', 'Impact', 'UI', 'Ambience'],
-        coverImage: '',
-        icon: '',
-        ideaImages: {},
-        taskImages: {},
-        assetCategories: {},
-        sfxTags: {},
-        taskAssignees: {},
-        sprint: { name: '', goal: '', startDate: '', endDate: '' },
-      });
+      const nextMeta = pick<ProjectMeta>(5, DEFAULT_META_STATE);
       const nextBalance = pick<BalanceData>(6, { tables: [] });
       const nextDevlog = pick<DevlogEntry[]>(7, []);
       const nextSfx = pick<AudioAsset[]>(8, []);
       const nextDialogue = pick<DialogueData>(9, { graphs: [] });
       const nextLevelBoard = pick<BoardData>(10, { items: [], links: [] });
-      const nextPlaytest = pick<PlaytestData>(11, { totalSeconds: 0, builds: [], bugs: [], checklist: [] });
+      const nextPlaytest = pick<PlaytestData>(11, {
+        totalSeconds: 0,
+        builds: [],
+        bugs: [],
+        checklist: [],
+      });
 
       setTree(nextTree);
       setBoard(nextBoard);
@@ -475,12 +409,21 @@ export default function App() {
       setDialogue(nextDialogue);
       setLevelBoard(nextLevelBoard);
       setPlaytest(nextPlaytest);
+      setWorkspaceErrors(failedLabels);
+      setWorkspaceLoading(false);
 
-      // Load PROJECT_STATE snippet for Bento Overview
       api
         .readFile(project.id, 'PROJECT_STATE.md')
-        .then((r) => setStateSnippet(r.content.slice(0, 420)))
-        .catch(() => setStateSnippet(''));
+        .then((r) => {
+          if (loadId === workspaceLoadIdRef.current && activeProjectIdRef.current === project.id) {
+            setStateSnippet(r.content.slice(0, 420));
+          }
+        })
+        .catch(() => {
+          if (loadId === workspaceLoadIdRef.current && activeProjectIdRef.current === project.id) {
+            setStateSnippet('');
+          }
+        });
 
       const findFirstMd = (nodes: FileNode[], prefix = ''): string => {
         for (const n of nodes) {
@@ -502,62 +445,64 @@ export default function App() {
           nextTree.some((n) => n.type === 'file' && n.name === f)
         ) || findFirstMd(nextTree);
       if (defaultDoc) {
-        await openFile(project.id, defaultDoc, false);
-      } else {
-        setActiveFile('');
-        setFileContent('');
-        setSavedContent('');
+        await docManager.openFile(project.id, defaultDoc, false, { bypassGuard: true });
       }
     },
-    [openFile]
+    [balanceQueue, docManager, clearHistory]
   );
 
-  const isDirty = fileContent !== savedContent;
+  const activeFile = docManager.activeFile;
+  const isDirty = docManager.isDirty;
 
   // Live disk sync for Antigravity / external edits
   useEffect(() => {
     if (!activeProject) return;
+    const pid = activeProject.id;
     let cancelled = false;
     const poll = async () => {
       try {
-        const { mtimes } = await api.getSyncState(activeProject.id, activeFile || undefined);
-        if (cancelled) return;
+        const { mtimes } = await api.getSyncState(pid, activeFile || undefined);
+        if (cancelled || activeProjectIdRef.current !== pid) return;
         const prev = lastMtimesRef.current;
         const hasPrev = Object.keys(prev).length > 0;
         let changed = false;
         for (const [k, v] of Object.entries(mtimes)) {
           if (hasPrev && prev[k] !== undefined && prev[k] !== v) {
             changed = true;
-            if (k === 'TASK_BOARD.md') setBoard(await api.getTasks(activeProject.id));
-            if (k === 'IDEAS.md') setIdeas(await api.getIdeas(activeProject.id));
+            if (k === 'TASK_BOARD.md') setBoard(await api.getTasks(pid));
+            if (k === 'IDEAS.md') setIdeas(await api.getIdeas(pid));
             if (k === 'PROJECT_STATE.md') {
-              api.readFile(activeProject.id, 'PROJECT_STATE.md').then((r) => setStateSnippet(r.content.slice(0, 420))).catch(() => {});
+              api
+                .readFile(pid, 'PROJECT_STATE.md')
+                .then((r) => {
+                  if (!cancelled && activeProjectIdRef.current === pid) {
+                    setStateSnippet(r.content.slice(0, 420));
+                  }
+                })
+                .catch(() => {});
             }
-            if (k === activeFile && !isDirty) {
-              const f = await api.readFile(activeProject.id, activeFile);
-              setFileContent(f.content);
-              setSavedContent(f.content);
-              setFileRevision(f.revision || '');
+            if (k === activeFile) {
+              await docManager.handleExternalFileChange(pid);
             }
           }
         }
         lastMtimesRef.current = mtimes;
-        if (changed) {
-          setTree(await api.getFileTree(activeProject.id));
-          setGit(await api.getGit(activeProject.id));
+        if (changed && !cancelled && activeProjectIdRef.current === pid) {
+          setTree(await api.getFileTree(pid));
+          setGit(await api.getGit(pid));
           flash('Synced external disk changes');
         }
       } catch {
         // ignore transient poll errors
       }
     };
-    poll();
+    void poll();
     const timer = setInterval(poll, 3000);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [activeProject, activeFile, isDirty]);
+  }, [activeProject, activeFile, docManager, flash]);
 
   // Real-time SSE sync for multi-user team collaboration
   useEffect(() => {
@@ -571,6 +516,7 @@ export default function App() {
     }
 
     const handleSync = async (resource?: string, byUser?: string) => {
+      if (activeProjectIdRef.current !== pid) return;
       try {
         switch (resource) {
           case 'tasks':
@@ -586,7 +532,9 @@ export default function App() {
             setAssets(await api.listAssets(pid));
             break;
           case 'balance':
-            setBalance(await api.getBalance(pid));
+            if (!balanceQueue.hasPending) {
+              setBalance(await api.getBalance(pid));
+            }
             break;
           case 'devlog':
             setDevlog(await api.getDevlog(pid));
@@ -611,15 +559,14 @@ export default function App() {
           case 'tree': {
             setTree(await api.getFileTree(pid));
             setGit(await api.getGit(pid));
-            if (activeFile && !isDirty) {
-              const f = await api.readFile(pid, activeFile);
-              setFileContent(f.content);
-              setSavedContent(f.content);
-              setFileRevision(f.revision || '');
+            if (activeFile) {
+              await docManager.handleExternalFileChange(pid);
             }
             api
               .readFile(pid, 'PROJECT_STATE.md')
-              .then((r) => setStateSnippet(r.content.slice(0, 420)))
+              .then((r) => {
+                if (activeProjectIdRef.current === pid) setStateSnippet(r.content.slice(0, 420));
+              })
               .catch(() => {});
             break;
           }
@@ -631,20 +578,14 @@ export default function App() {
               api.getMeta(pid),
               api.getGit(pid),
             ]);
+            if (activeProjectIdRef.current !== pid) return;
             setTree(nextTree);
             setBoard(nextBoard);
             setIdeas(nextIdeas);
             setMeta(nextMeta);
             setGit(nextGit);
-            if (activeFile && !isDirty) {
-              api
-                .readFile(pid, activeFile)
-                .then((f) => {
-                  setFileContent(f.content);
-                  setSavedContent(f.content);
-                  setFileRevision(f.revision || '');
-                })
-                .catch(() => {});
+            if (activeFile) {
+              await docManager.handleExternalFileChange(pid);
             }
             break;
           }
@@ -666,7 +607,7 @@ export default function App() {
           ts?: number;
         };
         if (data.type === 'sync') {
-          handleSync(data.resource, data.byUser);
+          void handleSync(data.resource, data.byUser);
         }
       } catch {
         // ignore keepalive / non-JSON frames
@@ -676,70 +617,11 @@ export default function App() {
     return () => {
       es?.close();
     };
-  }, [activeProject, activeFile, isDirty, auth?.user?.username]);
+  }, [activeProject, activeFile, auth?.user?.username, balanceQueue.hasPending, docManager, flash]);
 
   const handleSaveFile = useCallback(async () => {
-    if (!activeProject || !activeFile) return;
-    setSavingFile(true);
-    const pid = activeProject.id;
-    const relPath = activeFile;
-    const prevContent = savedContent;
-    const nextContent = fileContent;
-    try {
-      const saved = await api.writeFile(pid, relPath, nextContent, fileRevision || undefined);
-      setSavedContent(nextContent);
-      setFileRevision(saved.revision || '');
-      setSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-      const [nextTree, nextGit] = await Promise.all([
-        api.getFileTree(pid),
-        api.getGit(pid),
-      ]);
-      setTree(nextTree);
-      setGit(nextGit);
-      if (relPath === 'TASK_BOARD.md') setBoard(await api.getTasks(pid));
-      if (relPath === 'IDEAS.md') setIdeas(await api.getIdeas(pid));
-      if (relPath === 'PROJECT_STATE.md') setStateSnippet(nextContent.slice(0, 420));
-      if (prevContent !== nextContent) {
-        pushUndo({
-          label: `Save ${relPath}`,
-          undo: async () => {
-            const r = await api.writeFile(pid, relPath, prevContent);
-            setFileContent(prevContent);
-            setSavedContent(prevContent);
-            setFileRevision(r.revision || '');
-            setGit(await api.getGit(pid));
-          },
-          redo: async () => {
-            const r = await api.writeFile(pid, relPath, nextContent);
-            setFileContent(nextContent);
-            setSavedContent(nextContent);
-            setFileRevision(r.revision || '');
-            setGit(await api.getGit(pid));
-          },
-        });
-      }
-    } catch (err) {
-      const apiErr = err as { status?: number; message?: string; data?: { currentRevision?: string; currentContent?: string } };
-      if (apiErr.status === 409 && apiErr.data?.currentRevision) {
-        const reloadLatest = window.confirm(
-          'Conflict detected: this file was modified by another user or external editor.\n\nClick OK to reload the latest version (discarding your unsaved edits), or Cancel to keep your edits and overwrite on next Save.'
-        );
-        if (reloadLatest && typeof apiErr.data.currentContent === 'string') {
-          setFileContent(apiErr.data.currentContent);
-          setSavedContent(apiErr.data.currentContent);
-          setFileRevision(apiErr.data.currentRevision);
-          flash('Reloaded latest version from disk');
-        } else {
-          setFileRevision(apiErr.data.currentRevision);
-          flash('Conflict acknowledged — press Save again to overwrite with your version');
-        }
-      } else {
-        flash((err as Error).message);
-      }
-    } finally {
-      setSavingFile(false);
-    }
-  }, [activeProject, activeFile, fileContent, savedContent, fileRevision, pushUndo]);
+    await docManager.performSave();
+  }, [docManager]);
 
   const handleCreateFile = async (relPath: string) => {
     if (!activeProject) return;
@@ -818,23 +700,30 @@ export default function App() {
     });
   };
 
-  const applyBalanceDirect = useCallback(async (projectId: string, next: BalanceData) => {
-    setBalance(next);
-    await api.saveBalance(projectId, next);
-  }, []);
+  const applyBalanceDirect = useCallback(
+    async (projectId: string, next: BalanceData, immediate = true) => {
+      if (activeProjectIdRef.current === projectId) {
+        setBalance(next);
+      }
+      await balanceQueue.enqueue(next, immediate);
+    },
+    [balanceQueue]
+  );
 
-  const handleSaveBalance = async (next: BalanceData) => {
+  const handleSaveBalance = async (next: BalanceData, opts?: { immediate?: boolean }) => {
     if (!activeProject) return;
     const prevSnapshot = structuredClone(balance);
     const nextSnapshot = structuredClone(next);
     const pid = activeProject.id;
-    await applyBalanceDirect(pid, nextSnapshot);
+    const immediate = opts?.immediate ?? false;
+    setBalance(nextSnapshot);
     pushUndo({
       label: 'Balance Sheet',
-      coalesceKey: 'balance',
-      undo: () => applyBalanceDirect(pid, prevSnapshot),
-      redo: () => applyBalanceDirect(pid, nextSnapshot),
+      coalesceKey: immediate ? undefined : 'balance',
+      undo: () => applyBalanceDirect(pid, prevSnapshot, true),
+      redo: () => applyBalanceDirect(pid, nextSnapshot, true),
     });
+    await balanceQueue.enqueue(nextSnapshot, immediate);
   };
 
   const applyDevlogDirect = useCallback(async (projectId: string, next: DevlogEntry[]) => {
@@ -1153,8 +1042,45 @@ export default function App() {
         </>
       ) : (
         <div className="studio-layout">
-          {/* Concept 1: Categorized Studio Sidebar */}
-          <aside className="studio-sidebar">
+          <div className="mobile-topbar">
+            <button
+              type="button"
+              className="btn sm"
+              aria-label="Toggle studio navigation"
+              onClick={() => setSidebarOpen((v) => !v)}
+            >
+              {sidebarOpen ? <X size={15} /> : <Menu size={15} />} Menu
+            </button>
+            <strong
+              style={{
+                fontSize: 13.5,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {activeProject.name}
+            </strong>
+            <button
+              type="button"
+              className="btn ghost sm"
+              aria-label="Quick search"
+              onClick={() => setShowCmdK(true)}
+            >
+              <Search size={14} />
+            </button>
+          </div>
+
+          {sidebarOpen && (
+            <div
+              className="sidebar-backdrop"
+              aria-hidden="true"
+              onClick={() => setSidebarOpen(false)}
+            />
+          )}
+
+          {/* Categorized Studio Sidebar */}
+          <aside className={`studio-sidebar ${sidebarOpen ? 'open' : ''}`} aria-label="Workspace navigation">
             <div>
               <div className="project-pill-header">
                 <div className="project-thumb-mini">
@@ -1186,9 +1112,13 @@ export default function App() {
               </div>
 
               <button
+                type="button"
                 className="nav-item"
                 style={{ marginBottom: 8, background: 'var(--bg-surface)', border: '1px solid var(--border)' }}
-                onClick={() => setShowCmdK(true)}
+                onClick={() => {
+                  setShowCmdK(true);
+                  setSidebarOpen(false);
+                }}
               >
                 <span className="nav-item-left">
                   <Search size={14} /> Quick Search
@@ -1197,8 +1127,9 @@ export default function App() {
               </button>
 
               <button
+                type="button"
                 className={`nav-item ${view === 'overview' ? 'active' : ''}`}
-                onClick={() => setView('overview')}
+                onClick={() => navigateView('overview')}
               >
                 <span className="nav-item-left">
                   <LayoutDashboard size={15} /> Overview
@@ -1208,6 +1139,61 @@ export default function App() {
               <button
                 type="button"
                 className="nav-section-label nav-section-toggle"
+                aria-expanded={!collapsedGroups.create}
+                onClick={() => toggleGroup('create')}
+              >
+                <span>CREATE</span>
+                {collapsedGroups.create ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+              </button>
+              {!collapsedGroups.create && (
+                <>
+                  <button
+                    type="button"
+                    className={`nav-item ${view === 'docs' ? 'active' : ''}`}
+                    onClick={() => navigateView('docs')}
+                  >
+                    <span className="nav-item-left">
+                      <FileText size={15} /> GDD &amp; Docs
+                    </span>
+                    {isDirty && <span className="badge amber" style={{ fontSize: 10, padding: '1px 5px' }}>●</span>}
+                  </button>
+                  <button
+                    type="button"
+                    className={`nav-item ${view === 'ideas' ? 'active' : ''}`}
+                    onClick={() => navigateView('ideas')}
+                  >
+                    <span className="nav-item-left">
+                      <Lightbulb size={15} /> Ideas Vault
+                    </span>
+                    <span className="nav-count">{ideas.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`nav-item ${view === 'art' ? 'active' : ''}`}
+                    onClick={() => navigateView('art')}
+                  >
+                    <span className="nav-item-left">
+                      <ImagePlus size={15} /> Concept Art
+                    </span>
+                    <span className="nav-count">{assets.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`nav-item ${view === 'sfx' ? 'active' : ''}`}
+                    onClick={() => navigateView('sfx')}
+                  >
+                    <span className="nav-item-left">
+                      <Volume2 size={15} /> SFX Bank
+                    </span>
+                    <span className="nav-count">{sfxFiles.length}</span>
+                  </button>
+                </>
+              )}
+
+              <button
+                type="button"
+                className="nav-section-label nav-section-toggle"
+                aria-expanded={!collapsedGroups.design}
                 onClick={() => toggleGroup('design')}
               >
                 <span>DESIGN</span>
@@ -1216,43 +1202,9 @@ export default function App() {
               {!collapsedGroups.design && (
                 <>
                   <button
-                    className={`nav-item ${view === 'docs' ? 'active' : ''}`}
-                    onClick={() => setView('docs')}
-                  >
-                    <span className="nav-item-left">
-                      <FileText size={15} /> GDD & Docs
-                    </span>
-                  </button>
-                  <button
-                    className={`nav-item ${view === 'ideas' ? 'active' : ''}`}
-                    onClick={() => setView('ideas')}
-                  >
-                    <span className="nav-item-left">
-                      <Lightbulb size={15} /> Ideas Vault
-                    </span>
-                    <span className="nav-count">{ideas.length}</span>
-                  </button>
-                  <button
-                    className={`nav-item ${view === 'art' ? 'active' : ''}`}
-                    onClick={() => setView('art')}
-                  >
-                    <span className="nav-item-left">
-                      <ImagePlus size={15} /> Concept Art
-                    </span>
-                    <span className="nav-count">{assets.length}</span>
-                  </button>
-                  <button
-                    className={`nav-item ${view === 'sfx' ? 'active' : ''}`}
-                    onClick={() => setView('sfx')}
-                  >
-                    <span className="nav-item-left">
-                      <Volume2 size={15} /> SFX Bank
-                    </span>
-                    <span className="nav-count">{sfxFiles.length}</span>
-                  </button>
-                  <button
+                    type="button"
                     className={`nav-item ${view === 'dialogue' ? 'active' : ''}`}
-                    onClick={() => setView('dialogue')}
+                    onClick={() => navigateView('dialogue')}
                   >
                     <span className="nav-item-left">
                       <GitFork size={15} /> Dialogue Graph
@@ -1260,8 +1212,9 @@ export default function App() {
                     <span className="nav-count">{dialogue.graphs.length}</span>
                   </button>
                   <button
+                    type="button"
                     className={`nav-item ${view === 'board' ? 'active' : ''}`}
-                    onClick={() => setView('board')}
+                    onClick={() => navigateView('board')}
                   >
                     <span className="nav-item-left">
                       <Map size={15} /> Level Board
@@ -1269,8 +1222,9 @@ export default function App() {
                     <span className="nav-count">{levelBoard.items.length}</span>
                   </button>
                   <button
+                    type="button"
                     className={`nav-item ${view === 'balance' ? 'active' : ''}`}
-                    onClick={() => setView('balance')}
+                    onClick={() => navigateView('balance')}
                   >
                     <span className="nav-item-left">
                       <Table2 size={15} /> Balance Sheet
@@ -1278,8 +1232,9 @@ export default function App() {
                     <span className="nav-count">{balance.tables.length}</span>
                   </button>
                   <button
+                    type="button"
                     className={`nav-item ${view === 'simulator' ? 'active' : ''}`}
-                    onClick={() => setView('simulator')}
+                    onClick={() => navigateView('simulator')}
                   >
                     <span className="nav-item-left">
                       <Calculator size={15} /> Simulator
@@ -1291,16 +1246,18 @@ export default function App() {
               <button
                 type="button"
                 className="nav-section-label nav-section-toggle"
-                onClick={() => toggleGroup('build')}
+                aria-expanded={!collapsedGroups.produce}
+                onClick={() => toggleGroup('produce')}
               >
-                <span>BUILD</span>
-                {collapsedGroups.build ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                <span>PRODUCE</span>
+                {collapsedGroups.produce ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
               </button>
-              {!collapsedGroups.build && (
+              {!collapsedGroups.produce && (
                 <>
                   <button
+                    type="button"
                     className={`nav-item ${view === 'kanban' ? 'active' : ''}`}
-                    onClick={() => setView('kanban')}
+                    onClick={() => navigateView('kanban')}
                   >
                     <span className="nav-item-left">
                       <Kanban size={15} /> Kanban Board
@@ -1308,17 +1265,9 @@ export default function App() {
                     <span className="nav-count">{totalTasks}</span>
                   </button>
                   <button
-                    className={`nav-item ${view === 'playtest' ? 'active' : ''}`}
-                    onClick={() => setView('playtest')}
-                  >
-                    <span className="nav-item-left">
-                      <Bug size={15} /> Playtest & Timer
-                    </span>
-                    <span className="nav-count">{playtest.bugs.filter((b) => b.status === 'Open').length}</span>
-                  </button>
-                  <button
+                    type="button"
                     className={`nav-item ${view === 'devlog' ? 'active' : ''}`}
-                    onClick={() => setView('devlog')}
+                    onClick={() => navigateView('devlog')}
                   >
                     <span className="nav-item-left">
                       <BookOpen size={15} /> Devlog
@@ -1326,16 +1275,18 @@ export default function App() {
                     <span className="nav-count">{devlog.length}</span>
                   </button>
                   <button
+                    type="button"
                     className={`nav-item ${view === 'files' ? 'active' : ''}`}
-                    onClick={() => setView('files')}
+                    onClick={() => navigateView('files')}
                   >
                     <span className="nav-item-left">
                       <FolderTree size={15} /> Project Files
                     </span>
                   </button>
                   <button
+                    type="button"
                     className={`nav-item ${view === 'git' ? 'active' : ''}`}
-                    onClick={() => setView('git')}
+                    onClick={() => navigateView('git')}
                   >
                     <span className="nav-item-left">
                       <GitBranch size={15} /> GitHub Sync
@@ -1348,6 +1299,29 @@ export default function App() {
               <button
                 type="button"
                 className="nav-section-label nav-section-toggle"
+                aria-expanded={!collapsedGroups.validate}
+                onClick={() => toggleGroup('validate')}
+              >
+                <span>VALIDATE</span>
+                {collapsedGroups.validate ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+              </button>
+              {!collapsedGroups.validate && (
+                <button
+                  type="button"
+                  className={`nav-item ${view === 'playtest' ? 'active' : ''}`}
+                  onClick={() => navigateView('playtest')}
+                >
+                  <span className="nav-item-left">
+                    <Bug size={15} /> Playtest &amp; Timer
+                  </span>
+                  <span className="nav-count">{playtest.bugs.filter((b) => b.status === 'Open').length}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="nav-section-label nav-section-toggle"
+                aria-expanded={!collapsedGroups.ai}
                 onClick={() => toggleGroup('ai')}
               >
                 <span>AI STUDIO</span>
@@ -1356,33 +1330,37 @@ export default function App() {
               {!collapsedGroups.ai && (
                 <>
                   <button
+                    type="button"
                     className={`nav-item ${view === 'ai' ? 'active' : ''}`}
-                    onClick={() => setView('ai')}
+                    onClick={() => navigateView('ai')}
                   >
                     <span className="nav-item-left">
                       <Sparkles size={15} /> AI Chat
                     </span>
                   </button>
-                  <button
-                    className="nav-item"
-                    onClick={() => {
-                      const w = window as unknown as {
-                        chrome?: { webview?: { postMessage: (msg: unknown) => void } };
-                      };
-                      if (w.chrome?.webview) {
-                        w.chrome.webview.postMessage({
-                          action: 'toggleWebPanel',
-                          url: 'https://gemini.google.com/app',
-                        });
-                      } else {
-                        api.openWebApp('gemini');
-                      }
-                    }}
-                  >
-                    <span className="nav-item-left">
-                      <PanelRightOpen size={15} /> Gemini Web Panel
-                    </span>
-                  </button>
+                  {!auth?.vpsMode && (
+                    <button
+                      type="button"
+                      className="nav-item"
+                      onClick={() => {
+                        const w = window as unknown as {
+                          chrome?: { webview?: { postMessage: (msg: unknown) => void } };
+                        };
+                        if (w.chrome?.webview) {
+                          w.chrome.webview.postMessage({
+                            action: 'toggleWebPanel',
+                            url: 'https://gemini.google.com/app',
+                          });
+                        } else {
+                          void api.openWebApp('gemini');
+                        }
+                      }}
+                    >
+                      <span className="nav-item-left">
+                        <PanelRightOpen size={15} /> Gemini Web Panel
+                      </span>
+                    </button>
+                  )}
                 </>
               )}
             </div>
@@ -1390,10 +1368,11 @@ export default function App() {
             <div className="sidebar-footer">
               <div style={{ display: 'flex', gap: 6, marginBottom: 4 }}>
                 <button
+                  type="button"
                   className="btn sm"
                   style={{ flex: 1 }}
                   disabled={undoStack.length === 0}
-                  onClick={performUndo}
+                  onClick={() => void performUndo()}
                   title={
                     undoStack.length > 0
                       ? `Undo: ${undoStack[undoStack.length - 1].label} (Ctrl+Z)`
@@ -1403,10 +1382,11 @@ export default function App() {
                   <Undo2 size={13} /> Undo {undoStack.length > 0 ? `(${undoStack.length})` : ''}
                 </button>
                 <button
+                  type="button"
                   className="btn sm"
                   style={{ flex: 1 }}
                   disabled={redoStack.length === 0}
-                  onClick={performRedo}
+                  onClick={() => void performRedo()}
                   title={
                     redoStack.length > 0
                       ? `Redo: ${redoStack[redoStack.length - 1].label} (Ctrl+Y)`
@@ -1417,10 +1397,16 @@ export default function App() {
                 </button>
               </div>
               <button
+                type="button"
                 className="nav-item"
                 onClick={() => {
-                  setActiveProject(null);
-                  loadProjects();
+                  docManager.guardUnsaved('All Games', () => {
+                    void balanceQueue.flush().finally(() => {
+                      docManager.resetDocument();
+                      setActiveProject(null);
+                      void loadProjects();
+                    });
+                  });
                 }}
               >
                 <span className="nav-item-left">
@@ -1473,7 +1459,44 @@ export default function App() {
 
           {/* Calm Single-Focus Main Stage */}
           <main className="main-stage">
+            {workspaceLoading && (
+              <div className="workspace-loading-bar" role="status">
+                <span>Loading workspace data for <strong>{activeProject.name}</strong>...</span>
+              </div>
+            )}
+            {workspaceErrors.length > 0 && (
+              <div className="workspace-error-bar" role="alert">
+                <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <AlertTriangle size={14} style={{ color: 'var(--red)', flexShrink: 0 }} />
+                  Failed to load {workspaceErrors.length} module{workspaceErrors.length > 1 ? 's' : ''}:{' '}
+                  {workspaceErrors.slice(0, 2).join(' · ')}
+                </span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => void loadWorkspace(activeProject)}
+                  >
+                    <RefreshCw size={12} /> Retry
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    onClick={() => setWorkspaceErrors([])}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
             <ErrorBoundary resetKey={`${activeProject.id}:${view}`}>
+              <Suspense
+                fallback={
+                  <div className="page-wrap" style={{ color: 'var(--text-muted)', fontSize: 13 }}>
+                    Loading module...
+                  </div>
+                }
+              >
             {view === 'overview' && (
               <ProjectOverview
                 project={activeProject}
@@ -1483,7 +1506,7 @@ export default function App() {
                 ideas={ideas}
                 assets={assets}
                 git={git}
-                onNavigate={(v) => setView(v)}
+                onNavigate={(v) => navigateView(v)}
                 onQuickGit={quickGit}
                 onCoverUploaded={handleSetCover}
                 onNotify={flash}
@@ -1492,15 +1515,23 @@ export default function App() {
 
             {view === 'docs' && (
               <GddWorkspace
-                filePath={activeFile}
-                content={fileContent}
-                dirty={isDirty}
-                saving={savingFile}
-                savedAt={savedAt}
+                filePath={docManager.activeFile}
+                content={docManager.fileContent}
+                dirty={docManager.isDirty}
+                saveStatus={docManager.saveStatus}
+                saveError={docManager.saveError}
+                readError={docManager.readError}
+                externalChangePending={Boolean(docManager.externalNotice)}
+                savedAt={docManager.savedAt}
+                autosaveDelayMs={docManager.autosaveDelayMs}
                 tree={tree}
-                onChange={setFileContent}
-                onSave={handleSaveFile}
-                onQuickOpen={(p) => openFile(activeProject.id, p, true)}
+                onChange={docManager.handleContentChange}
+                onSave={() => void handleSaveFile()}
+                onQuickOpen={(p) => void openFile(activeProject.id, p, true)}
+                onAutosaveDelayChange={docManager.setAutosaveDelayMs}
+                onReviewExternalConflict={docManager.openExternalConflictDiff}
+                onRetryRead={(p) => void openFile(activeProject.id, p, true, { bypassGuard: true })}
+                onCreateMissingFile={(p) => void docManager.createMissingFile(p)}
               />
             )}
 
@@ -1573,7 +1604,15 @@ export default function App() {
             )}
 
             {view === 'balance' && (
-              <BalanceSheet data={balance} onSave={handleSaveBalance} />
+              <BalanceSheet
+                data={balance}
+                saveStatus={balanceQueue.status}
+                saveError={balanceQueue.errorMessage}
+                lastSavedAt={balanceQueue.lastSavedAt}
+                onSave={handleSaveBalance}
+                onFlush={balanceQueue.flush}
+                onRetrySave={balanceQueue.retry}
+              />
             )}
 
             {view === 'simulator' && <BalanceSimulator balance={balance} />}
@@ -1671,6 +1710,7 @@ export default function App() {
                 activeFile={activeFile}
                 tree={tree}
                 envStatus={envStatus}
+                vpsMode={Boolean(auth?.vpsMode)}
                 onOpenSettings={() => openSettings('ai')}
                 onFileApplied={async (relPath) => {
                   const [nextTree, nextGit] = await Promise.all([
@@ -1679,17 +1719,23 @@ export default function App() {
                   ]);
                   setTree(nextTree);
                   setGit(nextGit);
-                  if (relPath === activeFile) await openFile(activeProject.id, relPath, false);
+                  if (relPath === activeFile) {
+                    await openFile(activeProject.id, relPath, false, { bypassGuard: true });
+                  }
                   if (relPath === 'TASK_BOARD.md') setBoard(await api.getTasks(activeProject.id));
                   if (relPath === 'IDEAS.md') setIdeas(await api.getIdeas(activeProject.id));
                   flash(`Applied edit to ${relPath}`);
                 }}
               />
             )}
+              </Suspense>
             </ErrorBoundary>
           </main>
         </div>
       )}
+
+      <UnsavedChangesModal prompt={docManager.unsavedPrompt} />
+      <DocumentConflictModal conflict={docManager.conflictState} />
 
       {toast && <div className="toast-float">{toast}</div>}
 

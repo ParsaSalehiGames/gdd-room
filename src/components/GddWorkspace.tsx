@@ -16,8 +16,12 @@ import {
   Code,
   FileText,
   AlignRight,
+  AlertTriangle,
+  RefreshCw,
+  FilePlus2,
 } from 'lucide-react';
 import type { FileNode } from '../types';
+import type { DocSaveStatus } from '../hooks/useDocumentManager';
 import { sanitizeHtml } from '../utils/sanitize';
 
 const PERSIAN_RE = /[\u0600-\u06FF]/;
@@ -49,12 +53,20 @@ interface Props {
   filePath: string;
   content: string;
   dirty: boolean;
-  saving: boolean;
+  saveStatus: DocSaveStatus;
+  saveError: string;
+  readError: { path: string; message: string; isNotFound: boolean } | null;
+  externalChangePending: boolean;
   savedAt: string;
+  autosaveDelayMs: number;
   tree: FileNode[];
   onChange: (next: string) => void;
   onSave: () => void;
   onQuickOpen: (relPath: string) => void;
+  onAutosaveDelayChange: (ms: number) => void;
+  onReviewExternalConflict: () => void;
+  onRetryRead: (relPath: string) => void;
+  onCreateMissingFile: (relPath: string) => void;
 }
 
 const DEFAULT_QUICK_DOCS = ['PROJECT_STATE.md', 'GDD.md', 'TASK_BOARD.md', 'IDEAS.md'];
@@ -140,13 +152,22 @@ export function GddWorkspace({
   filePath,
   content,
   dirty,
-  saving,
+  saveStatus,
+  saveError,
+  readError,
+  externalChangePending,
   savedAt,
+  autosaveDelayMs,
   tree,
   onChange,
   onSave,
   onQuickOpen,
+  onAutosaveDelayChange,
+  onReviewExternalConflict,
+  onRetryRead,
+  onCreateMissingFile,
 }: Props) {
+  const saving = saveStatus === 'saving';
   const [mode, setMode] = useState<'split' | 'edit' | 'preview'>('split');
   const [dirMode, setDirMode] = useState<'auto' | 'rtl' | 'ltr'>('auto');
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -263,6 +284,7 @@ export function GddWorkspace({
           <FileText size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
           <select
             className="select"
+            aria-label="Select document"
             style={{ width: 280, maxWidth: '45vw', padding: '5px 10px', fontSize: 13 }}
             value={filePath}
             onChange={(e) => onQuickOpen(e.target.value)}
@@ -276,25 +298,25 @@ export function GddWorkspace({
 
           {isMarkdown && mode !== 'preview' && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 2, paddingLeft: 6, borderLeft: '1px solid var(--border)' }}>
-              <button className="btn ghost sm" title="Bold (Ctrl+B)" onClick={() => wrapSelection('**', '**', 'bold')}>
+              <button type="button" className="btn ghost sm" aria-label="Bold" title="Bold (Ctrl+B)" onClick={() => wrapSelection('**', '**', 'bold')}>
                 <Bold size={14} />
               </button>
-              <button className="btn ghost sm" title="Italic (Ctrl+I)" onClick={() => wrapSelection('*', '*', 'italic')}>
+              <button type="button" className="btn ghost sm" aria-label="Italic" title="Italic (Ctrl+I)" onClick={() => wrapSelection('*', '*', 'italic')}>
                 <Italic size={14} />
               </button>
-              <button className="btn ghost sm" title="Heading 1" onClick={() => prefixLine('# ')}>
+              <button type="button" className="btn ghost sm" aria-label="Heading 1" title="Heading 1" onClick={() => prefixLine('# ')}>
                 <Heading1 size={14} />
               </button>
-              <button className="btn ghost sm" title="Heading 2" onClick={() => prefixLine('## ')}>
+              <button type="button" className="btn ghost sm" aria-label="Heading 2" title="Heading 2" onClick={() => prefixLine('## ')}>
                 <Heading2 size={14} />
               </button>
-              <button className="btn ghost sm" title="Bullet List" onClick={() => prefixLine('- ')}>
+              <button type="button" className="btn ghost sm" aria-label="Bullet list" title="Bullet List" onClick={() => prefixLine('- ')}>
                 <List size={14} />
               </button>
-              <button className="btn ghost sm" title="Quote" onClick={() => prefixLine('> ')}>
+              <button type="button" className="btn ghost sm" aria-label="Quote" title="Quote" onClick={() => prefixLine('> ')}>
                 <Quote size={14} />
               </button>
-              <button className="btn ghost sm" title="Inline Code" onClick={() => wrapSelection('`', '`', 'code')}>
+              <button type="button" className="btn ghost sm" aria-label="Inline code" title="Inline Code" onClick={() => wrapSelection('`', '`', 'code')}>
                 <Code size={14} />
               </button>
             </div>
@@ -352,21 +374,27 @@ export function GddWorkspace({
           {isMarkdown && (
             <div style={{ display: 'flex', gap: 2 }}>
               <button
+                type="button"
                 className={`btn sm ${mode === 'edit' ? '' : 'ghost'}`}
+                aria-label="Edit only"
                 title="Edit only"
                 onClick={() => setMode('edit')}
               >
                 <Code2 size={14} />
               </button>
               <button
+                type="button"
                 className={`btn sm ${mode === 'split' ? '' : 'ghost'}`}
+                aria-label="Split editor and preview"
                 title="Split editor & preview"
                 onClick={() => setMode('split')}
               >
                 <Columns2 size={14} />
               </button>
               <button
+                type="button"
                 className={`btn sm ${mode === 'preview' ? '' : 'ghost'}`}
+                aria-label="Preview only"
                 title="Preview only"
                 onClick={() => setMode('preview')}
               >
@@ -375,25 +403,135 @@ export function GddWorkspace({
             </div>
           )}
 
+          <select
+            className="select"
+            aria-label="Autosave delay"
+            title="Autosave delay"
+            style={{ width: 112, padding: '4px 8px', fontSize: 11.5 }}
+            value={String(autosaveDelayMs)}
+            onChange={(e) => onAutosaveDelayChange(Number(e.target.value))}
+          >
+            <option value="0">Autosave: Off</option>
+            <option value="1500">Auto: 1.5s</option>
+            <option value="2000">Auto: 2s</option>
+            <option value="5000">Auto: 5s</option>
+          </select>
+
+          {saveStatus === 'error' && (
+            <span className="badge red" title={saveError || 'Save failed'}>
+              <AlertTriangle size={11} /> Save Error
+            </span>
+          )}
+          {saveStatus === 'unsaved' && (
+            <span className="badge amber">Unsaved</span>
+          )}
+
           <button
-            className={`btn sm ${dirty ? 'primary' : ''}`}
-            disabled={!filePath || saving || !dirty}
+            type="button"
+            className={`btn sm ${dirty || saveStatus === 'error' ? 'primary' : ''}`}
+            disabled={!filePath || saving || (!dirty && saveStatus !== 'error')}
             onClick={onSave}
           >
             {saving ? (
               'Saving...'
+            ) : saveStatus === 'error' ? (
+              <>
+                <RefreshCw size={13} /> Retry Save
+              </>
             ) : dirty ? (
               <>
                 <Save size={13} /> Save
               </>
             ) : (
               <>
-                <Check size={13} /> {savedAt ? `Saved ${savedAt}` : 'Synced'}
+                <Check size={13} /> {savedAt ? `Saved ${savedAt}` : 'Saved'}
               </>
             )}
           </button>
         </div>
       </div>
+
+      {externalChangePending && (
+        <div
+          role="alert"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            padding: '8px 24px',
+            background: 'var(--amber-soft)',
+            borderBottom: '1px solid rgba(234, 179, 8, 0.35)',
+            fontSize: 12.5,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-primary)' }}>
+            <AlertTriangle size={14} style={{ color: 'var(--amber)', flexShrink: 0 }} />
+            <strong>{filePath}</strong> was modified on disk while you have unsaved edits. Autosave is paused to prevent data loss.
+          </span>
+          <button type="button" className="btn primary sm" onClick={onReviewExternalConflict}>
+            Review Diff &amp; Resolve
+          </button>
+        </div>
+      )}
+
+      {saveStatus === 'error' && saveError && !externalChangePending && (
+        <div
+          role="alert"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            padding: '8px 24px',
+            background: 'var(--red-soft)',
+            borderBottom: '1px solid rgba(248, 113, 113, 0.35)',
+            fontSize: 12.5,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span style={{ color: 'var(--red)' }}>{saveError}</span>
+          <button type="button" className="btn sm" onClick={onSave}>
+            <RefreshCw size={12} /> Retry
+          </button>
+        </div>
+      )}
+
+      {readError && (
+        <div
+          role="alert"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            padding: '10px 24px',
+            background: 'var(--red-soft)',
+            borderBottom: '1px solid rgba(248, 113, 113, 0.35)',
+            fontSize: 12.5,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span style={{ color: 'var(--text-primary)' }}>
+            Could not open <code>{readError.path}</code>: {readError.message}. Your previous document was preserved.
+          </span>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button type="button" className="btn sm" onClick={() => onRetryRead(readError.path)}>
+              <RefreshCw size={12} /> Retry
+            </button>
+            {readError.isNotFound && (
+              <button
+                type="button"
+                className="btn primary sm"
+                onClick={() => onCreateMissingFile(readError.path)}
+              >
+                <FilePlus2 size={12} /> Create {readError.path}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {!filePath ? (
         <div style={{ padding: 32, color: 'var(--text-secondary)' }}>

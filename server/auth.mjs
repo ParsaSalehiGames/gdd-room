@@ -36,14 +36,44 @@ async function getSecret() {
   return cachedSecret;
 }
 
-export async function readUsers() {
-  try {
-    const raw = await fs.readFile(USERS_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
+export class UsersStoreError extends Error {
+  constructor(message, cause) {
+    super(message);
+    this.name = 'UsersStoreError';
+    this.code = 'USERS_STORE_CORRUPT';
+    this.status = 503;
+    if (cause) this.cause = cause;
   }
+}
+
+export async function readUsers() {
+  let raw;
+  try {
+    raw = await fs.readFile(USERS_FILE, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return [];
+    }
+    throw new UsersStoreError(
+      `User database cannot be read (${err?.code || 'IO_ERROR'}). Failing closed for security.`,
+      err
+    );
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new UsersStoreError(
+      'User database (studio.users.json) contains malformed JSON. Failing closed for security.',
+      err
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new UsersStoreError(
+      'User database (studio.users.json) has invalid format (expected array). Failing closed for security.'
+    );
+  }
+  return parsed;
 }
 
 async function writeUsers(users) {
@@ -196,7 +226,13 @@ export function parseCookies(cookieHeader) {
 }
 
 function isSecureRequest(req) {
-  return Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https');
+  // Rely on Express's trust-proxy-aware req.secure rather than arbitrary raw headers
+  return Boolean(req.secure);
+}
+
+export function getClientIp(req) {
+  // Express derives req.ip using app.set('trust proxy', ...) safely
+  return req.ip || req.socket?.remoteAddress || 'unknown';
 }
 
 export function setSessionCookie(req, res, token) {
@@ -225,6 +261,7 @@ export function clearSessionCookie(req, res) {
 
 export async function attachUserMiddleware(req, _res, next) {
   req.user = null;
+  req.usersStoreError = null;
   try {
     const cookies = parseCookies(req.headers.cookie);
     const token = cookies[SESSION_COOKIE_NAME];
@@ -237,8 +274,11 @@ export async function attachUserMiddleware(req, _res, next) {
         }
       }
     }
-  } catch {
+  } catch (err) {
     req.user = null;
+    if (err?.code === 'USERS_STORE_CORRUPT') {
+      req.usersStoreError = err;
+    }
   }
   next();
 }
@@ -250,12 +290,7 @@ const rateBuckets = new Map();
 
 export function loginRateLimiter(req, res, next) {
   const now = Date.now();
-  const forwarded = req.headers['x-forwarded-for'];
-  const ip =
-    (typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : '') ||
-    req.ip ||
-    req.socket?.remoteAddress ||
-    'unknown';
+  const ip = getClientIp(req);
 
   // Opportunistic cleanup
   if (rateBuckets.size > 500) {

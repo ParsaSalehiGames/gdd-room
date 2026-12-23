@@ -7,6 +7,7 @@ import { APP_ROOT, IS_SEA, getMaskedEnv, saveEnvKeys } from './env.mjs';
 import {
   attachUserMiddleware,
   loginRateLimiter,
+  getClientIp,
   hasAnyUsers,
   isRegistrationOpen,
   listPublicUsers,
@@ -19,6 +20,13 @@ import {
 } from './auth.mjs';
 import {
   testProviderKey,
+  listProviderModels,
+  validateAiChatPayload,
+  listAiConversations,
+  getAiConversation,
+  saveAiConversation,
+  updateAiConversation,
+  deleteAiConversation,
   runAiChat,
   runLocalCommand,
   generateNanoBananaImage,
@@ -81,6 +89,7 @@ import {
   getGitSummary,
   runGit,
   buildProjectTraceability,
+  runProjectDoctor,
 } from './project.mjs';
 import fs from 'node:fs/promises';
 
@@ -88,11 +97,25 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3001;
 const HOST = process.env.HOST || (VPS_MODE ? '0.0.0.0' : '127.0.0.1');
 
+// Trusted proxy configuration: in VPS mode behind Caddy, trust 1 hop by default (configurable via TRUST_PROXY).
+// In local mode, never trust arbitrary X-Forwarded-* headers.
+const rawTrustProxy = process.env.TRUST_PROXY;
+if (rawTrustProxy !== undefined && rawTrustProxy !== '') {
+  if (rawTrustProxy === 'false' || rawTrustProxy === '0') app.set('trust proxy', false);
+  else if (rawTrustProxy === 'true') app.set('trust proxy', true);
+  else if (/^\d+$/.test(rawTrustProxy)) app.set('trust proxy', Number(rawTrustProxy));
+  else app.set('trust proxy', rawTrustProxy);
+} else {
+  app.set('trust proxy', VPS_MODE ? 1 : false);
+}
+
 // Security headers
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-XSS-Protection', '0');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   next();
 });
 
@@ -163,9 +186,17 @@ app.post('/api/shutdown', (_req, res) => {
   setTimeout(() => process.exit(0), 100);
 });
 
+function sendAuthError(res, err, fallbackStatus = 400) {
+  if (err?.code === 'USERS_STORE_CORRUPT' || err?.status === 503) {
+    return res.status(503).json({ error: err.message, code: 'USERS_STORE_CORRUPT' });
+  }
+  return res.status(fallbackStatus).json({ error: err.message });
+}
+
 // Multi-User Auth
 app.get('/api/auth/me', async (req, res) => {
   try {
+    if (req.usersStoreError) throw req.usersStoreError;
     const hasUsers = await hasAnyUsers();
     const registrationOpen = await isRegistrationOpen(req.user);
     res.json({
@@ -176,12 +207,13 @@ app.get('/api/auth/me', async (req, res) => {
       registrationOpen,
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendAuthError(res, err, 500);
   }
 });
 
 app.post('/api/auth/register', loginRateLimiter, async (req, res) => {
   try {
+    if (req.usersStoreError) throw req.usersStoreError;
     if (!(await isRegistrationOpen(req.user))) {
       return res
         .status(403)
@@ -195,12 +227,13 @@ app.post('/api/auth/register', loginRateLimiter, async (req, res) => {
     }
     res.json({ user });
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    sendAuthError(res, err, 400);
   }
 });
 
 app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
   try {
+    if (req.usersStoreError) throw req.usersStoreError;
     const { username, password } = req.body || {};
     const user = await authenticateUser({ username, password });
     if (!user) {
@@ -210,7 +243,7 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
     setSessionCookie(req, res, token);
     res.json({ user });
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    sendAuthError(res, err, 400);
   }
 });
 
@@ -219,11 +252,12 @@ app.post('/api/auth/logout', (req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/auth/users', requireAuthIfVps, async (_req, res) => {
+app.get('/api/auth/users', requireAuthIfVps, async (req, res) => {
   try {
+    if (req.usersStoreError) throw req.usersStoreError;
     res.json(await listPublicUsers());
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendAuthError(res, err, 500);
   }
 });
 
@@ -329,6 +363,70 @@ function requireProjectManage(req, res, next) {
   next();
 }
 
+// Role-based AI access policy: viewers cannot consume paid AI resources by default
+function requireAiPermission(req, res, next) {
+  const allowViewerAi = String(process.env.ALLOW_VIEWER_AI || 'false').toLowerCase() === 'true';
+  if (!allowViewerAi && !canUserWriteProject(req.project, req.user, VPS_MODE)) {
+    return res.status(403).json({
+      error: 'AI access requires editor or owner permissions (viewer accounts cannot invoke AI providers).',
+    });
+  }
+  next();
+}
+
+// Per-user and per-project AI rate limiter
+const AI_RATE_WINDOW_MS = 60 * 1000;
+const AI_USER_MAX_PER_MIN = Math.max(1, Number(process.env.AI_RATE_LIMIT_USER_PER_MIN) || 20);
+const AI_PROJECT_MAX_PER_MIN = Math.max(1, Number(process.env.AI_RATE_LIMIT_PROJECT_PER_MIN) || 40);
+const aiUserBuckets = new Map();
+const aiProjectBuckets = new Map();
+
+function checkRateBucket(map, key, limit, now) {
+  if (map.size > 1000) {
+    for (const [k, b] of map.entries()) {
+      if (now > b.resetAt) map.delete(k);
+    }
+  }
+  let bucket = map.get(key);
+  if (!bucket || now > bucket.resetAt) {
+    bucket = { count: 0, resetAt: now + AI_RATE_WINDOW_MS };
+    map.set(key, bucket);
+  }
+  bucket.count += 1;
+  if (bucket.count > limit) {
+    return Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+  }
+  return 0;
+}
+
+function aiRateLimiter(req, res, next) {
+  const now = Date.now();
+  const userKey = req.user?.id || `ip:${getClientIp(req)}`;
+  const projKey = req.project?.id || req.params.id || 'global';
+  const userRetry = checkRateBucket(aiUserBuckets, userKey, AI_USER_MAX_PER_MIN, now);
+  if (userRetry > 0) {
+    res.setHeader('Retry-After', String(userRetry));
+    return res.status(429).json({
+      error: `AI user rate limit exceeded (${AI_USER_MAX_PER_MIN}/min). Retry in ${userRetry}s.`,
+    });
+  }
+  const projRetry = checkRateBucket(aiProjectBuckets, projKey, AI_PROJECT_MAX_PER_MIN, now);
+  if (projRetry > 0) {
+    res.setHeader('Retry-After', String(projRetry));
+    return res.status(429).json({
+      error: `AI project rate limit exceeded (${AI_PROJECT_MAX_PER_MIN}/min). Retry in ${projRetry}s.`,
+    });
+  }
+  next();
+}
+
+function getAiUserScope(req) {
+  if (VPS_MODE && req.user?.id) {
+    return `user-${req.user.id}`;
+  }
+  return 'local';
+}
+
 // Project Visibility & Team Members
 app.put('/api/projects/:id/visibility', requireProject, requireProjectManage, async (req, res) => {
   try {
@@ -416,6 +514,14 @@ app.get('/api/projects/:id/summary', requireProject, async (req, res) => {
 app.get('/api/projects/:id/traceability', requireProject, async (req, res) => {
   try {
     res.json(await buildProjectTraceability(req.project.folderPath));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/projects/:id/doctor', requireProject, async (req, res) => {
+  try {
+    res.json(await runProjectDoctor(req.project.folderPath));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -753,10 +859,79 @@ app.post('/api/projects/:id/git/branch', requireProject, requireProjectWrite, as
   res.json({ ...result, git: await getGitSummary(req.project.folderPath) });
 });
 
-// AI Chat & Local Command Runner (Step 2)
-app.post('/api/projects/:id/ai/chat', requireProject, async (req, res) => {
+// Dynamic AI model discovery (never exposes API keys)
+app.get('/api/ai/models', requireAuthIfVps, async (req, res) => {
   try {
-    const { provider, model, messages, contextPaths, rolePrompt } = req.body || {};
+    const provider = String(req.query.provider || 'gemini');
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    res.json(await listProviderModels(provider, { forceRefresh }));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Persistent AI Conversations (isolated per user in VPS mode)
+app.get('/api/projects/:id/ai/conversations', requireProject, async (req, res) => {
+  try {
+    res.json(await listAiConversations(req.project.folderPath, getAiUserScope(req)));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/projects/:id/ai/conversations/:convId', requireProject, async (req, res) => {
+  try {
+    res.json(
+      await getAiConversation(req.project.folderPath, getAiUserScope(req), req.params.convId)
+    );
+  } catch (err) {
+    res.status(err.code === 'ENOENT' ? 404 : 400).json({ error: err.message });
+  }
+});
+
+app.post('/api/projects/:id/ai/conversations', requireProject, requireAiPermission, async (req, res) => {
+  try {
+    res.json(await saveAiConversation(req.project.folderPath, getAiUserScope(req), req.body || {}));
+  } catch (err) {
+    const status = typeof err.status === 'number' ? err.status : 400;
+    res.status(status).json({ error: err.message });
+  }
+});
+
+app.patch('/api/projects/:id/ai/conversations/:convId', requireProject, requireAiPermission, async (req, res) => {
+  try {
+    res.json(
+      await updateAiConversation(
+        req.project.folderPath,
+        getAiUserScope(req),
+        req.params.convId,
+        req.body || {}
+      )
+    );
+  } catch (err) {
+    const status = err.code === 'ENOENT' ? 404 : typeof err.status === 'number' ? err.status : 400;
+    res.status(status).json({ error: err.message });
+  }
+});
+
+app.delete('/api/projects/:id/ai/conversations/:convId', requireProject, requireAiPermission, async (req, res) => {
+  try {
+    res.json(
+      await deleteAiConversation(req.project.folderPath, getAiUserScope(req), req.params.convId)
+    );
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// AI Chat & Local Command Runner
+app.post('/api/projects/:id/ai/chat', requireProject, requireAiPermission, aiRateLimiter, async (req, res) => {
+  try {
+    const validationError = validateAiChatPayload(req.body);
+    if (validationError) {
+      return res.status(400).json({ error: validationError });
+    }
+    const { provider, model, messages, contextPaths, rolePrompt } = req.body;
     const result = await runAiChat({
       provider,
       model,
@@ -767,7 +942,9 @@ app.post('/api/projects/:id/ai/chat', requireProject, async (req, res) => {
     });
     res.json(result);
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    const msg = err?.message || 'AI request failed';
+    const isTimeout = /timed out/i.test(msg);
+    res.status(isTimeout ? 504 : 400).json({ error: msg });
   }
 });
 
@@ -838,7 +1015,7 @@ app.post('/api/projects/:id/run-cmd', requireProject, requireProjectWrite, async
 });
 
 // Nano Banana Concept Art (Step 3)
-app.post('/api/projects/:id/ai/image', requireProject, requireProjectWrite, async (req, res) => {
+app.post('/api/projects/:id/ai/image', requireProject, requireProjectWrite, aiRateLimiter, async (req, res) => {
   try {
     const { prompt, model, style, referencePaths } = req.body || {};
     const result = await generateNanoBananaImage({

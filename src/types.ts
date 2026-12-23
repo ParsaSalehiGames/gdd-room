@@ -184,9 +184,61 @@ export interface ChatMessage {
 
 export interface CommandResult {
   ok: boolean;
+  timedOut?: boolean;
   exitCode: number;
   stdout: string;
   stderr: string;
+}
+
+export interface AiConversationSummary {
+  id: string;
+  title: string;
+  provider: AiProvider;
+  model: string;
+  roleId: string;
+  messageCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AiConversation extends AiConversationSummary {
+  contextPaths: string[];
+  messages: ChatMessage[];
+}
+
+export interface AiModelDiscoveryResult {
+  provider: AiProvider;
+  models: string[];
+  source: 'live' | 'fallback';
+  note?: string;
+  cached?: boolean;
+}
+
+export interface DoctorFinding {
+  id: string;
+  category: string;
+  status: 'pass' | 'warn' | 'fail';
+  title: string;
+  detail: string;
+  targetView: 'docs' | 'kanban' | 'ideas' | 'art' | 'git' | 'ai' | 'balance' | 'board' | 'playtest' | 'devlog' | 'dialogue';
+  actionLabel: string;
+}
+
+export interface ProjectDoctorReport {
+  summary: {
+    score: number;
+    passCount: number;
+    warnCount: number;
+    failCount: number;
+    totalChecks: number;
+    tbdCount: number;
+    brokenAssetCount: number;
+    dialogueIssueCount: number;
+    balanceWarningCount: number;
+    openBugCount: number;
+  };
+  findings: DoctorFinding[];
+  checkedAt: string;
 }
 
 export interface ConceptArtAsset {

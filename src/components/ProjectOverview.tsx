@@ -15,13 +15,16 @@ import {
   Stethoscope,
   CheckCircle2,
   AlertCircle,
+  XCircle,
   Link2,
+  RefreshCw,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
   ConceptArtAsset,
   GitSummary,
   IdeaItem,
+  ProjectDoctorReport,
   ProjectMeta,
   ProjectSummary,
   TaskBoard,
@@ -37,7 +40,18 @@ interface Props {
   assets: ConceptArtAsset[];
   git: GitSummary;
   onNavigate: (
-    view: 'docs' | 'kanban' | 'ideas' | 'art' | 'git' | 'ai' | 'balance' | 'board' | 'playtest' | 'devlog'
+    view:
+      | 'docs'
+      | 'kanban'
+      | 'ideas'
+      | 'art'
+      | 'git'
+      | 'ai'
+      | 'balance'
+      | 'board'
+      | 'playtest'
+      | 'devlog'
+      | 'dialogue'
   ) => void;
   onQuickGit: (op: 'pull' | 'push') => void;
   onCoverUploaded: (relPath: string) => Promise<void>;
@@ -61,6 +75,20 @@ export function ProjectOverview({
   const [trace, setTrace] = useState<TraceabilityReport | null>(null);
   const [traceFilter, setTraceFilter] = useState('');
   const [expandedConceptId, setExpandedConceptId] = useState<string>('');
+  const [doctor, setDoctor] = useState<ProjectDoctorReport | null>(null);
+  const [doctorLoading, setDoctorLoading] = useState(false);
+
+  const loadDoctor = async (projectId: string) => {
+    setDoctorLoading(true);
+    try {
+      const report = await api.getProjectDoctor(projectId);
+      setDoctor(report);
+    } catch {
+      setDoctor(null);
+    } finally {
+      setDoctorLoading(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -72,10 +100,22 @@ export function ProjectOverview({
       .catch(() => {
         if (active) setTrace(null);
       });
+    setDoctorLoading(true);
+    api
+      .getProjectDoctor(project.id)
+      .then((res) => {
+        if (active) setDoctor(res);
+      })
+      .catch(() => {
+        if (active) setDoctor(null);
+      })
+      .finally(() => {
+        if (active) setDoctorLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [project.id, board, ideas, projectStateSnippet]);
+  }, [project.id, board, ideas, projectStateSnippet, git.dirtyCount]);
 
   const launch = async (target: 'explorer' | 'vscode' | 'engine') => {
     try {
@@ -334,105 +374,95 @@ export function ProjectOverview({
           )}
         </div>
 
-        {/* Card 5: Project Doctor (Health Check) */}
-        <div className="bento-card">
-          <div className="bento-card-header">
+        {/* Card 5: Project Doctor (Real Static Health Diagnostics) */}
+        <div className="bento-card" style={{ gridColumn: '1 / -1' }}>
+          <div className="bento-card-header" style={{ flexWrap: 'wrap' }}>
             <div className="bento-card-title">
               <span className="icon-box green">
                 <Stethoscope size={15} />
               </span>
               Project Doctor
-            </div>
-            {(() => {
-              const hasGdd = projectStateSnippet.trim().length >= 30;
-              const hasSprint = Boolean(meta.sprint?.name?.trim());
-              const hasTasks = totalTasks > 0;
-              const gitClean = git.isRepo && git.dirtyCount === 0;
-              const hasVisuals = Boolean(meta.coverImage) || assets.length > 0;
-              const okCount = [hasGdd, hasSprint, hasTasks, gitClean, hasVisuals].filter(Boolean).length;
-              return (
-                <span className={`badge ${okCount === 5 ? 'green' : okCount >= 3 ? 'amber' : 'red'}`}>
-                  {okCount}/5
-                </span>
-              );
-            })()}
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 7, fontSize: 12.5 }}>
-            {[
-              {
-                ok: projectStateSnippet.trim().length >= 30,
-                label: 'GDD / State snippet written',
-                fix: 'Edit',
-                view: 'docs' as const,
-              },
-              {
-                ok: Boolean(meta.sprint?.name?.trim()),
-                label: meta.sprint?.name?.trim() ? `Sprint: ${meta.sprint.name}` : 'No active weekly sprint',
-                fix: 'Set',
-                view: 'kanban' as const,
-              },
-              {
-                ok: totalTasks > 0,
-                label: totalTasks > 0 ? `${totalTasks - doneTasks} open tasks left` : 'Kanban board is empty',
-                fix: 'Open',
-                view: 'kanban' as const,
-              },
-              {
-                ok: git.isRepo && git.dirtyCount === 0,
-                label: !git.isRepo
-                  ? 'Git not initialized'
-                  : git.dirtyCount > 0
-                  ? `${git.dirtyCount} uncommitted changes`
-                  : `Git clean (${git.branch})`,
-                fix: 'Sync',
-                view: 'git' as const,
-              },
-              {
-                ok: Boolean(meta.coverImage) || assets.length > 0,
-                label: assets.length > 0 ? `${assets.length} concept art files` : 'No cover or concept art yet',
-                fix: 'Add',
-                view: 'art' as const,
-              },
-            ].map((item) => (
-              <div
-                key={item.label}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                }}
-              >
+              {doctor && (
                 <span
+                  className={`badge ${
+                    doctor.summary.failCount === 0 && doctor.summary.score >= 80
+                      ? 'green'
+                      : doctor.summary.score >= 50
+                      ? 'amber'
+                      : 'red'
+                  }`}
+                >
+                  {doctor.summary.score}% · {doctor.summary.passCount} pass · {doctor.summary.warnCount} warn ·{' '}
+                  {doctor.summary.failCount} issue{doctor.summary.failCount === 1 ? '' : 's'}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="btn ghost sm"
+              disabled={doctorLoading}
+              onClick={() => void loadDoctor(project.id)}
+              title="Re-run Project Doctor diagnostics"
+            >
+              <RefreshCw size={12} /> {doctorLoading ? 'Checking...' : 'Re-check'}
+            </button>
+          </div>
+
+          {!doctor ? (
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+              {doctorLoading ? 'Running project diagnostics...' : 'Project Doctor report unavailable.'}
+            </div>
+          ) : (
+            <div className="doctor-findings-grid">
+              {doctor.findings.map((item) => (
+                <div
+                  key={item.id}
                   style={{
                     display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    color: item.ok ? 'var(--text-primary)' : 'var(--text-secondary)',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
+                    alignItems: 'flex-start',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    padding: '10px 12px',
+                    borderRadius: 10,
+                    border: `1px solid ${
+                      item.status === 'fail'
+                        ? 'rgba(248, 113, 113, 0.35)'
+                        : item.status === 'warn'
+                        ? 'rgba(234, 179, 8, 0.28)'
+                        : 'var(--border)'
+                    }`,
+                    background: 'var(--bg-elevated)',
                   }}
                 >
-                  {item.ok ? (
-                    <CheckCircle2 size={13} style={{ color: 'var(--green)', flexShrink: 0 }} />
-                  ) : (
-                    <AlertCircle size={13} style={{ color: 'var(--amber)', flexShrink: 0 }} />
-                  )}
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.label}</span>
-                </span>
-                {!item.ok && (
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, minWidth: 0 }}>
+                    {item.status === 'pass' ? (
+                      <CheckCircle2 size={14} style={{ color: 'var(--green)', flexShrink: 0, marginTop: 2 }} />
+                    ) : item.status === 'fail' ? (
+                      <XCircle size={14} style={{ color: 'var(--red)', flexShrink: 0, marginTop: 2 }} />
+                    ) : (
+                      <AlertCircle size={14} style={{ color: 'var(--amber)', flexShrink: 0, marginTop: 2 }} />
+                    )}
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>
+                        {item.title}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+                        {item.detail}
+                      </div>
+                    </div>
+                  </div>
                   <button
+                    type="button"
                     className="btn ghost sm"
-                    style={{ fontSize: 11, padding: '1px 6px', flexShrink: 0 }}
-                    onClick={() => onNavigate(item.view)}
+                    style={{ fontSize: 11, padding: '2px 7px', flexShrink: 0 }}
+                    onClick={() => onNavigate(item.targetView)}
                   >
-                    {item.fix} →
+                    {item.actionLabel} →
                   </button>
-                )}
-              </div>
-            ))}
-          </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Design-to-Production Traceability Matrix */}
