@@ -170,7 +170,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     name: 'GDD Room',
-    version: '0.2.0',
+    version: '0.2.2',
     apiVersion: SERVER_API_VERSION,
     isSea: IS_SEA,
     vpsMode: VPS_MODE,
