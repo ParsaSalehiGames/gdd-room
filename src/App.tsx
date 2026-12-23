@@ -39,12 +39,18 @@ import { useThemeTypography } from './hooks/useThemeTypography';
 import { useUndoRedo } from './hooks/useUndoRedo';
 import { useBalanceQueue } from './hooks/useBalanceQueue';
 import { useDocumentManager } from './hooks/useDocumentManager';
+import { useProjectCollaboration } from './hooks/useProjectCollaboration';
+import { useCollaborativeDoc } from './hooks/useCollaborativeDoc';
+import { PresenceBar } from './components/PresenceBar';
 import type {
   AudioAsset,
   AuthState,
   AuthUser,
   BalanceData,
   BoardData,
+  BoardItem,
+  BoardLink,
+  CollabSyncEvent,
   ConceptArtAsset,
   DevlogEntry,
   DialogueData,
@@ -453,6 +459,166 @@ export default function App() {
 
   const activeFile = docManager.activeFile;
   const isDirty = docManager.isDirty;
+
+  // Compute current user's role in active project
+  const activeProjectRole: 'owner' | 'editor' | 'viewer' | 'none' = (() => {
+    if (!activeProject) return 'none';
+    if (!auth?.vpsMode) return 'owner';
+    const user = auth?.user || null;
+    if (!user) return 'none';
+    if (user.role === 'admin' || !activeProject.ownerId || activeProject.ownerId === user.id) return 'owner';
+    const m = (activeProject.members || []).find((x) => x.userId === user.id);
+    if (m) return m.role;
+    return activeProject.visibility === 'team' ? 'editor' : 'none';
+  })();
+  const canWriteActiveProject = activeProjectRole === 'owner' || activeProjectRole === 'editor';
+  const canManageActiveProject = activeProjectRole === 'owner';
+
+  const handleCollabSync = useCallback(
+    (event: CollabSyncEvent) => {
+      if (!activeProjectIdRef.current || event.projectId !== activeProjectIdRef.current) return;
+      if (event.resource === 'board') {
+        const payload = event.payload as
+          | { item?: BoardItem; itemId?: string; link?: BoardLink; linkId?: string; board?: BoardData }
+          | undefined;
+        if (event.action === 'board:replace' && payload?.board) {
+          setLevelBoard(payload.board);
+          return;
+        }
+        if (event.action === 'item:create' && payload?.item) {
+          const created = payload.item;
+          setLevelBoard((prev) => ({
+            ...prev,
+            items: prev.items.some((i) => i.id === created.id)
+              ? prev.items.map((i) => (i.id === created.id ? created : i))
+              : [...prev.items, created],
+          }));
+          return;
+        }
+        if ((event.action === 'item:update' || event.action === 'comment:add' || event.action === 'comment:delete') && payload?.item) {
+          const updated = payload.item;
+          setLevelBoard((prev) => ({
+            ...prev,
+            items: prev.items.some((i) => i.id === updated.id)
+              ? prev.items.map((i) => (i.id === updated.id ? updated : i))
+              : [...prev.items, updated],
+          }));
+          return;
+        }
+        if (event.action === 'item:delete' && payload?.itemId) {
+          const delId = payload.itemId;
+          setLevelBoard((prev) => ({
+            items: prev.items.filter((i) => i.id !== delId),
+            links: prev.links.filter((l) => l.from !== delId && l.to !== delId),
+          }));
+          return;
+        }
+        if (event.action === 'link:create' && payload?.link) {
+          const createdLink = payload.link;
+          setLevelBoard((prev) => ({
+            ...prev,
+            links: prev.links.some((l) => l.id === createdLink.id) ? prev.links : [...prev.links, createdLink],
+          }));
+          return;
+        }
+        if (event.action === 'link:delete' && payload?.linkId) {
+          const delLinkId = payload.linkId;
+          setLevelBoard((prev) => ({
+            ...prev,
+            links: prev.links.filter((l) => l.id !== delLinkId),
+          }));
+          return;
+        }
+      }
+    },
+    []
+  );
+
+  const collab = useProjectCollaboration({
+    projectId: activeProject?.id || null,
+    onMemberJoined: (member) => {
+      if (member.userId !== auth?.user?.id) {
+        flash(`${member.displayName} joined the project`);
+      }
+    },
+    onSync: handleCollabSync,
+  });
+
+  const collabDoc = useCollaborativeDoc({
+    projectId: activeProject?.id || null,
+    filePath: view === 'docs' ? activeFile : '',
+    wsStatus: collab.status,
+    canWrite: canWriteActiveProject,
+    sendJson: collab.sendJson,
+    subscribe: collab.subscribe,
+    onRemoteContent: (nextContent, revision) => {
+      docManager.syncFromCollab(nextContent, revision);
+    },
+    onDocSaved: ({ revision, savedAt }) => {
+      docManager.markSavedFromCollab(revision, savedAt);
+    },
+    onPeerJoined: (member) => {
+      if (member.userId !== auth?.user?.id) {
+        flash(`${member.displayName} opened ${activeFile.split('/').pop() || activeFile}`);
+      }
+    },
+  });
+
+  const handleBoardPresenceChange = useCallback(
+    (info: { itemId: string; itemTitle: string; mode: 'viewing' | 'editing'; field?: string; isTyping?: boolean }) => {
+      collab.updatePresence({
+        view: 'board',
+        mode: info.mode,
+        itemId: info.itemId,
+        itemTitle: info.itemTitle,
+        field: info.field || '',
+        isTyping: Boolean(info.isTyping),
+        cursor: null,
+      });
+    },
+    [collab.updatePresence]
+  );
+
+  const sendBoardPreview = useCallback(
+    (itemId: string, patch: { x?: number; y?: number; w?: number; h?: number }) => {
+      collab.sendJson({ type: 'board:preview', itemId, ...patch });
+    },
+    [collab.sendJson]
+  );
+
+  // Keep presence view/item/mode synced with workspace navigation
+  useEffect(() => {
+    if (!activeProject) return;
+    if (view === 'docs') {
+      collab.updatePresence({
+        view: 'docs',
+        mode: isDirty ? 'editing' : 'viewing',
+        itemId: activeFile || '',
+        itemTitle: activeFile ? activeFile.split('/').pop() || activeFile : '',
+        field: isDirty ? 'editor' : '',
+      });
+    } else if (view !== 'board') {
+      collab.updatePresence({
+        view,
+        mode: view === 'balance' && balanceQueue.hasPending ? 'editing' : 'viewing',
+        itemId: '',
+        itemTitle: '',
+        field: '',
+        isTyping: false,
+        cursor: null,
+      });
+    } else {
+      collab.updatePresence({
+        view: 'board',
+        mode: 'viewing',
+        itemId: '',
+        itemTitle: '',
+        field: '',
+        isTyping: false,
+        cursor: null,
+      });
+    }
+  }, [activeProject, view, activeFile, isDirty, balanceQueue.hasPending, collab.updatePresence]);
 
   // Live disk sync for Antigravity / external edits
   useEffect(() => {
@@ -1459,6 +1625,14 @@ export default function App() {
 
           {/* Calm Single-Focus Main Stage */}
           <main className="main-stage">
+            <PresenceBar
+              status={collab.status}
+              selfClientId={collab.selfClientId}
+              members={collab.members}
+              offlineMembers={collab.offlineMembers}
+              currentView={view}
+              activeItemTitle={view === 'docs' && activeFile ? activeFile.split('/').pop() || activeFile : undefined}
+            />
             {workspaceLoading && (
               <div className="workspace-loading-bar" role="status">
                 <span>Loading workspace data for <strong>{activeProject.name}</strong>...</span>
@@ -1525,8 +1699,33 @@ export default function App() {
                 savedAt={docManager.savedAt}
                 autosaveDelayMs={docManager.autosaveDelayMs}
                 tree={tree}
-                onChange={docManager.handleContentChange}
-                onSave={() => void handleSaveFile()}
+                canWrite={canWriteActiveProject}
+                collabLive={collabDoc.ready && collab.status === 'connected'}
+                collabLastSyncedBy={collabDoc.lastSyncedBy}
+                collaborators={collab.members.filter(
+                  (m) => m.view === 'docs' && m.itemId === docManager.activeFile && m.clientId !== collab.selfClientId
+                )}
+                onCursorChange={(cursor, isTyping) => {
+                  collab.updatePresence({
+                    view: 'docs',
+                    mode: canWriteActiveProject && (isTyping || docManager.isDirty) ? 'editing' : 'viewing',
+                    itemId: docManager.activeFile || '',
+                    itemTitle: docManager.activeFile ? docManager.activeFile.split('/').pop() || docManager.activeFile : '',
+                    field: isTyping ? 'editor' : '',
+                    isTyping,
+                    cursor,
+                  });
+                }}
+                onChange={(next) => {
+                  if (collabDoc.ready) {
+                    collabDoc.applyLocalText(next);
+                  }
+                  docManager.handleContentChange(next);
+                }}
+                onSave={() => {
+                  if (collabDoc.ready && collabDoc.flushSave()) return;
+                  void handleSaveFile();
+                }}
                 onQuickOpen={(p) => void openFile(activeProject.id, p, true)}
                 onAutosaveDelayChange={docManager.setAutosaveDelayMs}
                 onReviewExternalConflict={docManager.openExternalConflictDiff}
@@ -1599,7 +1798,20 @@ export default function App() {
                 data={levelBoard}
                 assets={assets}
                 sfxFiles={sfxFiles}
+                tree={tree}
+                taskBoard={board}
+                currentUser={auth?.user || null}
+                canWrite={canWriteActiveProject}
+                canManage={canManageActiveProject}
+                presenceMembers={collab.members}
+                selfClientId={collab.selfClientId}
+                onPresenceChange={handleBoardPresenceChange}
+                sendBoardPreview={sendBoardPreview}
+                subscribeCollab={collab.subscribe}
                 onSave={handleSaveLevelBoard}
+                onBoardChange={setLevelBoard}
+                onOpenDoc={(relPath) => void openFile(activeProject.id, relPath, true)}
+                onNotify={flash}
               />
             )}
 

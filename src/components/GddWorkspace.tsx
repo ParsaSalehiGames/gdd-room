@@ -19,8 +19,11 @@ import {
   AlertTriangle,
   RefreshCw,
   FilePlus2,
+  Lock,
+  Radio,
+  Pencil,
 } from 'lucide-react';
-import type { FileNode } from '../types';
+import type { FileNode, PresenceCursor, PresenceMember } from '../types';
 import type { DocSaveStatus } from '../hooks/useDocumentManager';
 import { sanitizeHtml } from '../utils/sanitize';
 
@@ -67,6 +70,11 @@ interface Props {
   onReviewExternalConflict: () => void;
   onRetryRead: (relPath: string) => void;
   onCreateMissingFile: (relPath: string) => void;
+  canWrite?: boolean;
+  collaborators?: PresenceMember[];
+  collabLive?: boolean;
+  collabLastSyncedBy?: string;
+  onCursorChange?: (cursor: PresenceCursor | null, isTyping: boolean) => void;
 }
 
 const DEFAULT_QUICK_DOCS = ['PROJECT_STATE.md', 'GDD.md', 'TASK_BOARD.md', 'IDEAS.md'];
@@ -166,11 +174,40 @@ export function GddWorkspace({
   onReviewExternalConflict,
   onRetryRead,
   onCreateMissingFile,
+  canWrite = true,
+  collaborators = [],
+  collabLive = false,
+  collabLastSyncedBy = '',
+  onCursorChange,
 }: Props) {
   const saving = saveStatus === 'saving';
   const [mode, setMode] = useState<'split' | 'edit' | 'preview'>('split');
   const [dirMode, setDirMode] = useState<'auto' | 'rtl' | 'ltr'>('auto');
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+    };
+  }, []);
+
+  const reportCursor = (el: HTMLTextAreaElement | null, isTyping: boolean) => {
+    if (!el || !onCursorChange) return;
+    const start = el.selectionStart || 0;
+    const end = el.selectionEnd || 0;
+    const before = el.value.slice(0, start);
+    const lines = before.split('\n');
+    const line = lines.length;
+    const col = (lines[lines.length - 1]?.length || 0) + 1;
+    onCursorChange({ start, end, line, col }, isTyping);
+    if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+    if (isTyping) {
+      typingTimerRef.current = setTimeout(() => {
+        onCursorChange({ start, end, line, col }, false);
+      }, 1800);
+    }
+  };
 
   const isMarkdown = filePath.toLowerCase().endsWith('.md');
   const effectiveDocDir: 'rtl' | 'ltr' =
@@ -426,10 +463,24 @@ export function GddWorkspace({
             <span className="badge amber">Unsaved</span>
           )}
 
+          {!canWrite && (
+            <span className="badge amber" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <Lock size={11} /> Read-only
+            </span>
+          )}
+          {collabLive && (
+            <span
+              className="badge green"
+              title={collabLastSyncedBy ? `CRDT real-time sync active (last edit: ${collabLastSyncedBy})` : 'CRDT real-time sync active'}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11 }}
+            >
+              <Radio size={11} /> Live Sync
+            </span>
+          )}
           <button
             type="button"
             className={`btn sm ${dirty || saveStatus === 'error' ? 'primary' : ''}`}
-            disabled={!filePath || saving || (!dirty && saveStatus !== 'error')}
+            disabled={!canWrite || !filePath || saving || (!dirty && saveStatus !== 'error')}
             onClick={onSave}
           >
             {saving ? (
@@ -450,6 +501,74 @@ export function GddWorkspace({
           </button>
         </div>
       </div>
+
+      {collaborators.length > 0 && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            padding: '5px 18px',
+            background: 'var(--bg-surface)',
+            borderBottom: '1px solid var(--border)',
+            fontSize: 11.5,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>In this document:</span>
+          {collaborators.map((c) => {
+            const selLen = c.cursor ? Math.abs(c.cursor.end - c.cursor.start) : 0;
+            return (
+              <span
+                key={c.clientId}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '2px 8px 2px 4px',
+                  borderRadius: 999,
+                  background: `${c.color}1c`,
+                  border: `1px solid ${c.color}55`,
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <span
+                  style={{
+                    width: 18,
+                    height: 18,
+                    borderRadius: '50%',
+                    background: c.color,
+                    color: '#fff',
+                    fontSize: 9.5,
+                    fontWeight: 700,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  {c.initials}
+                </span>
+                <strong style={{ fontSize: 11.5 }}>{c.displayName}</strong>
+                {c.isTyping ? (
+                  <span style={{ color: c.color, display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                    <Pencil size={10} /> typing...
+                  </span>
+                ) : c.mode === 'editing' ? (
+                  <span style={{ color: 'var(--text-secondary)' }}>editing</span>
+                ) : (
+                  <span style={{ color: 'var(--text-muted)' }}>viewing</span>
+                )}
+                {c.cursor && (
+                  <span style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: 10.5 }}>
+                    Ln {c.cursor.line}, Col {c.cursor.col}
+                    {selLen > 0 ? ` (${selLen} sel)` : ''}
+                  </span>
+                )}
+              </span>
+            );
+          })}
+        </div>
+      )}
 
       {externalChangePending && (
         <div
@@ -546,7 +665,15 @@ export function GddWorkspace({
               dir={dirMode === 'auto' ? effectiveDocDir : dirMode}
               style={{ textAlign: effectiveDocDir === 'rtl' ? 'right' : 'left' }}
               value={content}
-              onChange={(e) => onChange(e.target.value)}
+              readOnly={!canWrite}
+              onChange={(e) => {
+                if (!canWrite) return;
+                onChange(e.target.value);
+                reportCursor(e.currentTarget, true);
+              }}
+              onSelect={(e) => reportCursor(e.currentTarget, false)}
+              onKeyUp={(e) => reportCursor(e.currentTarget, false)}
+              onClick={(e) => reportCursor(e.currentTarget, false)}
               spellCheck={false}
             />
           )}

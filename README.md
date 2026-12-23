@@ -31,7 +31,7 @@ Built by **Parsa Salehi** — [parsasalehigames.ir](https://parsasalehigames.ir)
   - **Concept Art & Moodboard**: custom categories, drag-and-drop, `Ctrl+V` clipboard paste, reference image slots, soft-delete **Trash Bin** with `Undo` and restore
   - **Balance Sheet & Simulator** (`BALANCE.json`): CSV import/export, sorting, reordering, double-confirm delete, deterministic TTK/DPS/drop-rate calculator
   - **Dialogue Graph** (`DIALOGUE.json`): visual node graph, in-app test play, export to `JSON`, UTF-8 BOM localization `CSV`, and standalone offline `Playable HTML`
-  - **Level Board** (`BOARD.json`): 2D spatial grid for rooms, notes, pinned concept art, and pinned **SFX** with inline Play/Stop
+  - **Level Board & Team Notes** (`BOARD.json`): 2D spatial grid for rooms, multi-line color-coded notes with author/timestamp, drag & direct resize, pin & auto-arrange, comments/replies, filters, linked GDD docs/Kanban tasks, pinned concept art, and pinned **SFX** with inline Play/Stop
   - **SFX Browser**: recursive scan for `.wav`/`.ogg`/`.mp3`/`.flac`/`.m4a`, Web Audio waveform preview, drag-tagging, upload, copy `res://` path
   - **Playtest Tracker & Devlog** (`PLAYTEST.json`, `DEVLOG.md`): dev timer, bug tracker with screenshot paste, ship checklist, build history
 - **AI Hub & Safety**
@@ -41,7 +41,7 @@ Built by **Parsa Salehi** — [parsasalehigames.ir](https://parsasalehigames.ir)
 - **Git & Collaboration**
   - Built-in `init`, `remote`, `branch`, `pull`, `push`, `commit`, and AI/local commit message suggestions
   - Deletion/large-commit safety confirmation before `git commit` and dirty-tree warning before `pull` or branch switch
-  - Optional multi-user team mode (`VPS_MODE=true`) with login, Personal/Team project visibility, SSE live sync, and Docker/Caddy config
+  - Optional multi-user team mode (`VPS_MODE=true`) with login, Personal/Team project visibility, **real-time WebSocket Presence** (online avatars, active members panel, viewing/editing indicators), **real-time Board Notes sync**, **Yjs CRDT collaborative Markdown editing** with live cursors, SSE fallback, and Docker/Caddy config — see [docs/REALTIME_COLLABORATION.md](docs/REALTIME_COLLABORATION.md)
 - **Themes & Windows Shell**
   - 16 built-in themes (8 dark, 8 light), custom accent theme, font family/size picker
   - Optional native Windows launcher (`WinForms` + `WebView2`) with single-instance lock, system tray minimize, and embedded web split pane

@@ -76,6 +76,13 @@ import {
   writeDialogueData,
   readBoardData,
   writeBoardData,
+  createBoardItem,
+  updateBoardItem,
+  deleteBoardItem,
+  addBoardItemComment,
+  deleteBoardItemComment,
+  createBoardLink,
+  deleteBoardLink,
   readPlaytestData,
   writePlaytestData,
   createSnapshot,
@@ -92,6 +99,7 @@ import {
   runProjectDoctor,
 } from './project.mjs';
 import fs from 'node:fs/promises';
+import { attachCollabServer } from './collab.mjs';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3001;
@@ -124,10 +132,14 @@ app.use('/api', attachUserMiddleware);
 
 const SERVER_API_VERSION = 6;
 
-// Real-Time SSE Multi-User Sync clients per project
+// Real-Time SSE + WebSocket Multi-User Sync
 const projectSseClients = new Map();
+let collabServer = null;
 
-function broadcastProjectSync(projectId, resource, req) {
+function broadcastProjectSync(projectId, resource, req, extra = null) {
+  if (collabServer) {
+    collabServer.broadcastSync(projectId, resource, req, extra);
+  }
   const clients = projectSseClients.get(projectId);
   if (!clients || clients.size === 0) return;
   const payload = JSON.stringify({
@@ -170,7 +182,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     name: 'GDD Room',
-    version: '0.2.2',
+    version: '0.3.0',
     apiVersion: SERVER_API_VERSION,
     isSea: IS_SEA,
     vpsMode: VPS_MODE,
@@ -503,6 +515,14 @@ app.get('/api/projects/:id/events', requireProject, (req, res) => {
   });
 });
 
+// Current online/recently-offline presence snapshot for a project
+app.get('/api/projects/:id/presence', requireProject, (req, res) => {
+  const snapshot = collabServer
+    ? collabServer.getProjectPresence(req.project.id)
+    : { members: [], offlineMembers: [] };
+  res.json(snapshot);
+});
+
 app.get('/api/projects/:id/summary', requireProject, async (req, res) => {
   try {
     res.json(await getProjectDetails(req.project));
@@ -553,7 +573,16 @@ app.put('/api/projects/:id/file', requireProject, requireProjectWrite, async (re
       return res.status(400).json({ error: 'Fields "path" and "content" are required' });
     }
     const result = await writeProjectFile(req.project.folderPath, relPath, content, { baseRevision });
-    broadcastProjectSync(req.project.id, 'files', req);
+    if (collabServer) {
+      collabServer.syncExternalFileWrite(
+        req.project.id,
+        relPath,
+        content,
+        result.revision,
+        req.user?.displayName || req.user?.username || 'local'
+      );
+    }
+    broadcastProjectSync(req.project.id, 'files', req, { path: relPath });
     res.json(result);
   } catch (err) {
     if (err.code === 'CONFLICT') {
@@ -728,6 +757,17 @@ app.put('/api/projects/:id/dialogue', requireProject, requireProjectWrite, async
 });
 
 // 2D Level Sketchpad & Free Moodboard (BOARD.json)
+function getRequestActor(req) {
+  if (req.user) {
+    return {
+      id: req.user.id,
+      name: req.user.displayName || req.user.username,
+      username: req.user.username,
+    };
+  }
+  return { id: 'local', name: 'Local User', username: 'local' };
+}
+
 app.get('/api/projects/:id/board', requireProject, async (req, res) => {
   try {
     res.json(await readBoardData(req.project.folderPath));
@@ -739,10 +779,127 @@ app.get('/api/projects/:id/board', requireProject, async (req, res) => {
 app.put('/api/projects/:id/board', requireProject, requireProjectWrite, async (req, res) => {
   try {
     const saved = await writeBoardData(req.project.folderPath, req.body || {});
-    broadcastProjectSync(req.project.id, 'board', req);
+    broadcastProjectSync(req.project.id, 'board', req, {
+      action: 'board:replace',
+      payload: { board: saved },
+    });
     res.json(saved);
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/projects/:id/board/items', requireProject, requireProjectWrite, async (req, res) => {
+  try {
+    const result = await createBoardItem(req.project.folderPath, req.body || {}, getRequestActor(req));
+    broadcastProjectSync(req.project.id, 'board', req, {
+      action: 'item:create',
+      payload: { item: result.item },
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.patch('/api/projects/:id/board/items/:itemId', requireProject, requireProjectWrite, async (req, res) => {
+  try {
+    const result = await updateBoardItem(
+      req.project.folderPath,
+      req.params.itemId,
+      req.body || {},
+      getRequestActor(req)
+    );
+    broadcastProjectSync(req.project.id, 'board', req, {
+      action: 'item:update',
+      payload: { item: result.item },
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(err.code === 'ENOENT' ? 404 : 400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/projects/:id/board/items/:itemId', requireProject, requireProjectWrite, async (req, res) => {
+  try {
+    const result = await deleteBoardItem(req.project.folderPath, req.params.itemId);
+    broadcastProjectSync(req.project.id, 'board', req, {
+      action: 'item:delete',
+      payload: { itemId: result.itemId },
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(err.code === 'ENOENT' ? 404 : 400).json({ error: err.message });
+  }
+});
+
+app.post('/api/projects/:id/board/items/:itemId/comments', requireProject, requireProjectWrite, async (req, res) => {
+  try {
+    const result = await addBoardItemComment(
+      req.project.folderPath,
+      req.params.itemId,
+      req.body?.text,
+      getRequestActor(req)
+    );
+    broadcastProjectSync(req.project.id, 'board', req, {
+      action: 'comment:add',
+      payload: { itemId: req.params.itemId, comment: result.comment, item: result.item },
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(err.code === 'ENOENT' ? 404 : 400).json({ error: err.message });
+  }
+});
+
+app.delete(
+  '/api/projects/:id/board/items/:itemId/comments/:commentId',
+  requireProject,
+  requireProjectWrite,
+  async (req, res) => {
+    try {
+      const canManage = canUserManageProject(req.project, req.user, VPS_MODE);
+      const result = await deleteBoardItemComment(
+        req.project.folderPath,
+        req.params.itemId,
+        req.params.commentId,
+        getRequestActor(req),
+        canManage
+      );
+      broadcastProjectSync(req.project.id, 'board', req, {
+        action: 'comment:delete',
+        payload: { itemId: req.params.itemId, commentId: req.params.commentId, item: result.item },
+      });
+      res.json(result);
+    } catch (err) {
+      const status = err.status || (err.code === 'ENOENT' ? 404 : 400);
+      res.status(status).json({ error: err.message });
+    }
+  }
+);
+
+app.post('/api/projects/:id/board/links', requireProject, requireProjectWrite, async (req, res) => {
+  try {
+    const result = await createBoardLink(req.project.folderPath, req.body || {});
+    broadcastProjectSync(req.project.id, 'board', req, {
+      action: 'link:create',
+      payload: { link: result.link },
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/projects/:id/board/links/:linkId', requireProject, requireProjectWrite, async (req, res) => {
+  try {
+    const result = await deleteBoardLink(req.project.folderPath, req.params.linkId);
+    broadcastProjectSync(req.project.id, 'board', req, {
+      action: 'link:delete',
+      payload: { linkId: result.linkId },
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
   }
 });
 
@@ -1299,6 +1456,8 @@ const server = app.listen(PORT, HOST, () => {
     openAppWindow(`http://127.0.0.1:${PORT}`);
   }
 });
+
+collabServer = attachCollabServer(server);
 
 server.on('error', (err) => {
   if (err.code === 'EADDRINUSE' && IS_SEA && !process.argv.includes('--no-open')) {

@@ -1149,14 +1149,100 @@ const DEFAULT_BOARD = {
   links: [{ id: 'l-1', from: 'b-room-1', to: 'b-room-2', label: 'Gate' }],
 };
 
-export async function readBoardData(rootPath) {
+const boardLocks = new Map();
+function withBoardLock(rootPath, fn) {
+  const key = path.resolve(rootPath);
+  const prev = boardLocks.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const tail = next.catch(() => {});
+  boardLocks.set(key, tail);
+  tail.finally(() => {
+    if (boardLocks.get(key) === tail) boardLocks.delete(key);
+  });
+  return next;
+}
+
+const VALID_BOARD_TYPES = new Set(['room', 'note', 'image', 'sfx']);
+
+function normalizeBoardComment(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const text = String(raw.text ?? '').trim().slice(0, 2000);
+  if (!text) return null;
+  return {
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `cmt-${crypto.randomBytes(4).toString('hex')}`,
+    authorId: typeof raw.authorId === 'string' && raw.authorId.trim() ? raw.authorId.trim() : 'local',
+    authorName: typeof raw.authorName === 'string' && raw.authorName.trim() ? raw.authorName.trim().slice(0, 64) : 'Local User',
+    text,
+    createdAt: typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : new Date().toISOString(),
+    ...(typeof raw.updatedAt === 'string' && raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
+  };
+}
+
+function normalizeBoardItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const type = VALID_BOARD_TYPES.has(raw.type) ? raw.type : 'note';
+  const w = Number.isFinite(Number(raw.w)) ? Math.max(140, Math.min(800, Math.round(Number(raw.w)))) : 220;
+  const h = Number.isFinite(Number(raw.h)) ? Math.max(80, Math.min(700, Math.round(Number(raw.h)))) : 135;
+  const x = Number.isFinite(Number(raw.x)) ? Math.max(0, Math.min(5000, Math.round(Number(raw.x)))) : 70;
+  const y = Number.isFinite(Number(raw.y)) ? Math.max(0, Math.min(5000, Math.round(Number(raw.y)))) : 70;
+  const comments = Array.isArray(raw.comments)
+    ? raw.comments.map(normalizeBoardComment).filter(Boolean)
+    : [];
+
+  const item = {
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `b-${crypto.randomBytes(4).toString('hex')}`,
+    type,
+    x,
+    y,
+    w,
+    h,
+    title: String(raw.title ?? '').slice(0, 140),
+    text: String(raw.text ?? '').slice(0, 12000),
+    color: typeof raw.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(raw.color.trim()) ? raw.color.trim() : '#f59e0b',
+    pinned: Boolean(raw.pinned),
+    zIndex: Number.isFinite(Number(raw.zIndex)) ? Math.round(Number(raw.zIndex)) : 0,
+    comments,
+  };
+
+  if (typeof raw.imagePath === 'string' && raw.imagePath) item.imagePath = raw.imagePath;
+  if (typeof raw.audioPath === 'string' && raw.audioPath) item.audioPath = raw.audioPath;
+  if (Array.isArray(raw.mechanics)) {
+    item.mechanics = raw.mechanics.map((m) => String(m).trim().replace(/^#/, '')).filter(Boolean).slice(0, 20);
+  }
+  if (typeof raw.linkedSfx === 'string' && raw.linkedSfx) item.linkedSfx = raw.linkedSfx;
+  if (typeof raw.linkedAsset === 'string' && raw.linkedAsset) item.linkedAsset = raw.linkedAsset;
+  if (typeof raw.linkedDoc === 'string' && raw.linkedDoc) item.linkedDoc = raw.linkedDoc.slice(0, 260);
+  if (typeof raw.linkedTaskId === 'string' && raw.linkedTaskId) item.linkedTaskId = raw.linkedTaskId.slice(0, 160);
+  if (typeof raw.authorId === 'string' && raw.authorId) item.authorId = raw.authorId;
+  if (typeof raw.authorName === 'string' && raw.authorName) item.authorName = raw.authorName.slice(0, 64);
+  if (typeof raw.createdAt === 'string' && raw.createdAt) item.createdAt = raw.createdAt;
+  if (typeof raw.updatedAt === 'string' && raw.updatedAt) item.updatedAt = raw.updatedAt;
+  if (typeof raw.updatedBy === 'string' && raw.updatedBy) item.updatedBy = raw.updatedBy.slice(0, 64);
+
+  return item;
+}
+
+function normalizeBoardLink(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const from = typeof raw.from === 'string' ? raw.from.trim() : '';
+  const to = typeof raw.to === 'string' ? raw.to.trim() : '';
+  if (!from || !to || from === to) return null;
+  return {
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `l-${crypto.randomBytes(4).toString('hex')}`,
+    from,
+    to,
+    label: String(raw.label ?? '').slice(0, 100),
+  };
+}
+
+async function readBoardDataUnlocked(rootPath) {
   try {
     const raw = await fs.readFile(path.join(rootPath, 'BOARD.json'), 'utf8');
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed?.items)) {
       return {
-        items: parsed.items,
-        links: Array.isArray(parsed.links) ? parsed.links : [],
+        items: parsed.items.map(normalizeBoardItem).filter(Boolean),
+        links: Array.isArray(parsed.links) ? parsed.links.map(normalizeBoardLink).filter(Boolean) : [],
       };
     }
   } catch {
@@ -1165,13 +1251,205 @@ export async function readBoardData(rootPath) {
   return structuredClone(DEFAULT_BOARD);
 }
 
-export async function writeBoardData(rootPath, data) {
+async function writeBoardDataUnlocked(rootPath, data) {
   const safe = {
-    items: Array.isArray(data?.items) ? data.items : [],
-    links: Array.isArray(data?.links) ? data.links : [],
+    items: Array.isArray(data?.items) ? data.items.map(normalizeBoardItem).filter(Boolean) : [],
+    links: Array.isArray(data?.links) ? data.links.map(normalizeBoardLink).filter(Boolean) : [],
   };
   await atomicWriteFile(path.join(rootPath, 'BOARD.json'), JSON.stringify(safe, null, 2) + '\n', 'utf8');
   return safe;
+}
+
+export async function readBoardData(rootPath) {
+  return readBoardDataUnlocked(rootPath);
+}
+
+export async function writeBoardData(rootPath, data) {
+  return withBoardLock(rootPath, () => writeBoardDataUnlocked(rootPath, data));
+}
+
+export async function createBoardItem(rootPath, input, actor = { id: 'local', name: 'Local User' }) {
+  return withBoardLock(rootPath, async () => {
+    const board = await readBoardDataUnlocked(rootPath);
+    const now = new Date().toISOString();
+    const maxZ = board.items.reduce((acc, it) => Math.max(acc, Number(it.zIndex) || 0), 0);
+    const item = normalizeBoardItem({
+      ...input,
+      id: typeof input?.id === 'string' && input.id.trim() ? input.id.trim() : `b-${crypto.randomBytes(4).toString('hex')}`,
+      authorId: actor?.id || 'local',
+      authorName: actor?.name || 'Local User',
+      createdAt: now,
+      updatedAt: now,
+      updatedBy: actor?.name || 'Local User',
+      zIndex: Number.isFinite(Number(input?.zIndex)) ? Number(input.zIndex) : maxZ + 1,
+      comments: [],
+    });
+    if (!item) throw new Error('Invalid board item payload');
+    board.items.push(item);
+    const saved = await writeBoardDataUnlocked(rootPath, board);
+    return { item, board: saved };
+  });
+}
+
+export async function updateBoardItem(rootPath, itemId, patch, actor = { id: 'local', name: 'Local User' }) {
+  return withBoardLock(rootPath, async () => {
+    const board = await readBoardDataUnlocked(rootPath);
+    const idx = board.items.findIndex((i) => i.id === itemId);
+    if (idx === -1) {
+      const err = new Error('Board item not found');
+      err.code = 'ENOENT';
+      throw err;
+    }
+    const existing = board.items[idx];
+    const allowedPatch = {};
+    const scalarKeys = [
+      'title',
+      'text',
+      'color',
+      'x',
+      'y',
+      'w',
+      'h',
+      'pinned',
+      'zIndex',
+      'imagePath',
+      'audioPath',
+      'linkedSfx',
+      'linkedAsset',
+      'linkedDoc',
+      'linkedTaskId',
+      'mechanics',
+    ];
+    for (const k of scalarKeys) {
+      if (Object.prototype.hasOwnProperty.call(patch || {}, k)) {
+        allowedPatch[k] = patch[k];
+      }
+    }
+    const merged = normalizeBoardItem({
+      ...existing,
+      ...allowedPatch,
+      id: existing.id,
+      type: existing.type,
+      authorId: existing.authorId || actor?.id || 'local',
+      authorName: existing.authorName || actor?.name || 'Local User',
+      createdAt: existing.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      updatedBy: actor?.name || 'Local User',
+      comments: existing.comments || [],
+    });
+    board.items[idx] = merged;
+    const saved = await writeBoardDataUnlocked(rootPath, board);
+    return { item: merged, board: saved };
+  });
+}
+
+export async function deleteBoardItem(rootPath, itemId) {
+  return withBoardLock(rootPath, async () => {
+    const board = await readBoardDataUnlocked(rootPath);
+    const exists = board.items.some((i) => i.id === itemId);
+    if (!exists) {
+      const err = new Error('Board item not found');
+      err.code = 'ENOENT';
+      throw err;
+    }
+    board.items = board.items.filter((i) => i.id !== itemId);
+    board.links = board.links.filter((l) => l.from !== itemId && l.to !== itemId);
+    const saved = await writeBoardDataUnlocked(rootPath, board);
+    return { deleted: true, itemId, board: saved };
+  });
+}
+
+export async function addBoardItemComment(rootPath, itemId, text, actor = { id: 'local', name: 'Local User' }) {
+  return withBoardLock(rootPath, async () => {
+    const cleanText = String(text ?? '').trim();
+    if (!cleanText) throw new Error('Comment text is required');
+    const board = await readBoardDataUnlocked(rootPath);
+    const idx = board.items.findIndex((i) => i.id === itemId);
+    if (idx === -1) {
+      const err = new Error('Board item not found');
+      err.code = 'ENOENT';
+      throw err;
+    }
+    const comment = normalizeBoardComment({
+      id: `cmt-${crypto.randomBytes(4).toString('hex')}`,
+      authorId: actor?.id || 'local',
+      authorName: actor?.name || 'Local User',
+      text: cleanText,
+      createdAt: new Date().toISOString(),
+    });
+    const item = {
+      ...board.items[idx],
+      comments: [...(board.items[idx].comments || []), comment],
+      updatedAt: new Date().toISOString(),
+      updatedBy: actor?.name || 'Local User',
+    };
+    board.items[idx] = item;
+    const saved = await writeBoardDataUnlocked(rootPath, board);
+    return { comment, item, board: saved };
+  });
+}
+
+export async function deleteBoardItemComment(
+  rootPath,
+  itemId,
+  commentId,
+  actor = { id: 'local', name: 'Local User' },
+  canManage = false
+) {
+  return withBoardLock(rootPath, async () => {
+    const board = await readBoardDataUnlocked(rootPath);
+    const idx = board.items.findIndex((i) => i.id === itemId);
+    if (idx === -1) {
+      const err = new Error('Board item not found');
+      err.code = 'ENOENT';
+      throw err;
+    }
+    const comments = board.items[idx].comments || [];
+    const target = comments.find((c) => c.id === commentId);
+    if (!target) {
+      const err = new Error('Comment not found');
+      err.code = 'ENOENT';
+      throw err;
+    }
+    if (!canManage && actor?.id !== 'local' && target.authorId !== actor?.id) {
+      const err = new Error('Only the comment author or project owner can delete this comment');
+      err.code = 'FORBIDDEN';
+      err.status = 403;
+      throw err;
+    }
+    const item = {
+      ...board.items[idx],
+      comments: comments.filter((c) => c.id !== commentId),
+      updatedAt: new Date().toISOString(),
+      updatedBy: actor?.name || 'Local User',
+    };
+    board.items[idx] = item;
+    const saved = await writeBoardDataUnlocked(rootPath, board);
+    return { deleted: true, itemId, commentId, item, board: saved };
+  });
+}
+
+export async function createBoardLink(rootPath, input) {
+  return withBoardLock(rootPath, async () => {
+    const board = await readBoardDataUnlocked(rootPath);
+    const link = normalizeBoardLink(input);
+    if (!link) throw new Error('Valid "from" and "to" item IDs are required');
+    const exists = board.links.some((l) => l.from === link.from && l.to === link.to);
+    if (!exists) {
+      board.links.push(link);
+    }
+    const saved = await writeBoardDataUnlocked(rootPath, board);
+    return { link, board: saved };
+  });
+}
+
+export async function deleteBoardLink(rootPath, linkId) {
+  return withBoardLock(rootPath, async () => {
+    const board = await readBoardDataUnlocked(rootPath);
+    board.links = board.links.filter((l) => l.id !== linkId);
+    const saved = await writeBoardDataUnlocked(rootPath, board);
+    return { deleted: true, linkId, board: saved };
+  });
 }
 
 const DEFAULT_PLAYTEST = {

@@ -435,6 +435,31 @@ export function useDocumentManager({
     performSave,
   ]);
 
+  const syncFromCollab = useCallback((nextContent: string, nextRevision?: string) => {
+    setFileContent(nextContent);
+    if (nextRevision !== undefined) {
+      setSavedContent(nextContent);
+      if (nextRevision) setFileRevision(nextRevision);
+      setSaveStatus('saved');
+      setSaveError('');
+      setExternalNotice(null);
+      setConflictState(null);
+    }
+  }, []);
+
+  const markSavedFromCollab = useCallback((revision: string, savedAtMs: number) => {
+    setFileContent((cur) => {
+      setSavedContent(cur);
+      return cur;
+    });
+    if (revision) setFileRevision(revision);
+    setSaveStatus('saved');
+    setSaveError('');
+    setExternalNotice(null);
+    setConflictState(null);
+    setSavedAt(new Date(savedAtMs || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+  }, []);
+
   return {
     activeFile,
     fileContent,
@@ -458,6 +483,8 @@ export function useDocumentManager({
     resetDocument,
     handleExternalFileChange,
     openExternalConflictDiff,
+    syncFromCollab,
+    markSavedFromCollab,
     dismissReadError: () => setReadError(null),
   };
 }

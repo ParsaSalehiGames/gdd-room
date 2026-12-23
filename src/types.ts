@@ -362,6 +362,15 @@ export interface DialogueData {
   graphs: DialogueGraph[];
 }
 
+export interface BoardNoteComment {
+  id: string;
+  authorId: string;
+  authorName: string;
+  text: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
 export interface BoardItem {
   id: string;
   type: 'room' | 'note' | 'image' | 'sfx';
@@ -377,6 +386,16 @@ export interface BoardItem {
   mechanics?: string[];
   linkedSfx?: string;
   linkedAsset?: string;
+  linkedDoc?: string;
+  linkedTaskId?: string;
+  authorId?: string;
+  authorName?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+  pinned?: boolean;
+  zIndex?: number;
+  comments?: BoardNoteComment[];
 }
 
 export interface BoardLink {
@@ -446,5 +465,43 @@ export interface TraceabilityReport {
     linkedAcrossModules: number;
   };
 }
+
+export type CollabConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'offline';
+
+export interface PresenceCursor {
+  start: number;
+  end: number;
+  line: number;
+  col: number;
+}
+
+export interface PresenceMember {
+  clientId: string;
+  userId: string;
+  displayName: string;
+  initials: string;
+  color: string;
+  role: 'owner' | 'editor' | 'viewer' | string;
+  status: 'online' | 'offline';
+  view: string;
+  mode: 'viewing' | 'editing';
+  itemId?: string;
+  itemTitle?: string;
+  field?: string;
+  isTyping?: boolean;
+  cursor?: PresenceCursor | null;
+  lastActiveAt: number;
+}
+
+export interface CollabSyncEvent {
+  projectId: string;
+  resource: string;
+  byUser?: string;
+  byUserId?: string;
+  action?: string;
+  payload?: unknown;
+  ts: number;
+}
+
 
 

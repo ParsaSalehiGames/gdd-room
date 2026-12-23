@@ -11,6 +11,9 @@ import type {
   AuthUser,
   BalanceData,
   BoardData,
+  BoardItem,
+  BoardLink,
+  BoardNoteComment,
   CommandResult,
   ConceptArtAsset,
   DevlogEntry,
@@ -365,6 +368,47 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(data),
     }),
+  createBoardItem: (id: string, item: Partial<BoardItem>) =>
+    request<{ item: BoardItem; board: BoardData }>(`/api/projects/${id}/board/items`, {
+      method: 'POST',
+      body: JSON.stringify(item),
+    }),
+  updateBoardItem: (id: string, itemId: string, patch: Partial<BoardItem>) =>
+    request<{ item: BoardItem; board: BoardData }>(
+      `/api/projects/${id}/board/items/${encodeURIComponent(itemId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    ),
+  deleteBoardItem: (id: string, itemId: string) =>
+    request<{ deleted: boolean; itemId: string; board: BoardData }>(
+      `/api/projects/${id}/board/items/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' }
+    ),
+  addBoardItemComment: (id: string, itemId: string, text: string) =>
+    request<{ comment: BoardNoteComment; item: BoardItem; board: BoardData }>(
+      `/api/projects/${id}/board/items/${encodeURIComponent(itemId)}/comments`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ text }),
+      }
+    ),
+  deleteBoardItemComment: (id: string, itemId: string, commentId: string) =>
+    request<{ deleted: boolean; itemId: string; commentId: string; item: BoardItem; board: BoardData }>(
+      `/api/projects/${id}/board/items/${encodeURIComponent(itemId)}/comments/${encodeURIComponent(commentId)}`,
+      { method: 'DELETE' }
+    ),
+  createBoardLink: (id: string, link: { from: string; to: string; label?: string }) =>
+    request<{ link: BoardLink; board: BoardData }>(`/api/projects/${id}/board/links`, {
+      method: 'POST',
+      body: JSON.stringify(link),
+    }),
+  deleteBoardLink: (id: string, linkId: string) =>
+    request<{ deleted: boolean; linkId: string; board: BoardData }>(
+      `/api/projects/${id}/board/links/${encodeURIComponent(linkId)}`,
+      { method: 'DELETE' }
+    ),
 
   getPlaytest: (id: string) => request<PlaytestData>(`/api/projects/${id}/playtest`),
   savePlaytest: (id: string, data: PlaytestData) =>
