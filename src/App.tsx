@@ -28,6 +28,7 @@ import {
   X,
   AlertTriangle,
   RefreshCw,
+  Server,
 } from 'lucide-react';
 import { api } from './api';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -1159,6 +1160,14 @@ export default function App() {
       envStatus?.CUSTOM_AI_BASE_URL?.isSet
   );
   const isAuthBlocked = Boolean(auth?.required && !auth.user);
+  const isDesktopWebView = Boolean(
+    typeof window !== 'undefined' &&
+      (window as unknown as { chrome?: { webview?: { postMessage: (msg: unknown) => void } } }).chrome?.webview
+  );
+  const openDesktopServerSwitcher = () => {
+    const w = window as unknown as { chrome?: { webview?: { postMessage: (msg: unknown) => void } } };
+    w.chrome?.webview?.postMessage({ action: 'openServerSwitcher' });
+  };
 
   return (
     <div className="app-shell">
@@ -1188,6 +1197,15 @@ export default function App() {
               </span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              {isDesktopWebView && (
+                <button
+                  className="btn sm"
+                  onClick={openDesktopServerSwitcher}
+                  title="Switch between Local Studio and Remote Team VPS"
+                >
+                  <Server size={14} /> {auth?.vpsMode ? 'Switch Server' : 'Connect VPS'}
+                </button>
+              )}
               <button className="btn sm" onClick={() => openSettings('appearance')}>
                 <Settings size={14} /> Settings
               </button>
@@ -1580,6 +1598,14 @@ export default function App() {
                 </span>
                 <span className="nav-count">{projects.length}</span>
               </button>
+              {isDesktopWebView && (
+                <button type="button" className="nav-item" onClick={openDesktopServerSwitcher}>
+                  <span className="nav-item-left">
+                    <Server size={14} /> {auth?.vpsMode ? 'Switch Server' : 'Connect VPS'}
+                  </span>
+                  <span className="nav-count">{auth?.vpsMode ? 'VPS' : 'Local'}</span>
+                </button>
+              )}
               <button className="nav-item" onClick={() => openSettings('appearance')}>
                 <span className="nav-item-left">
                   <Settings size={14} /> Settings

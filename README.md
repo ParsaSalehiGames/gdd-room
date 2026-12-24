@@ -44,7 +44,7 @@ Built by **Parsa Salehi** — [parsasalehigames.ir](https://parsasalehigames.ir)
   - Optional multi-user team mode (`VPS_MODE=true`) with login, Personal/Team project visibility, **real-time WebSocket Presence** (online avatars, active members panel, viewing/editing indicators), **real-time Board Notes sync**, **Yjs CRDT collaborative Markdown editing** with live cursors, SSE fallback, and Docker/Caddy config — see [docs/REALTIME_COLLABORATION.md](docs/REALTIME_COLLABORATION.md)
 - **Themes & Windows Shell**
   - 16 built-in themes (8 dark, 8 light), custom accent theme, font family/size picker
-  - Optional native Windows launcher (`WinForms` + `WebView2`) with single-instance lock, system tray minimize, and embedded web split pane
+  - Optional native Windows launcher (`WinForms` + `WebView2`) with single-instance lock, system tray minimize, **Local / Remote Team VPS switcher** (in-app button, tray menu, or `--server=<url>`), and embedded web split pane
 
 ## Quick Start (Web / Local Server)
 
