@@ -459,30 +459,39 @@ export function LevelBoard({
 
   const handleAutoArrange = async () => {
     if (!canWrite || localItems.length === 0) return;
-    const sorted = [...localItems].sort((a, b) => {
-      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-      const ta = a.updatedAt || a.createdAt || '';
-      const tb = b.updatedAt || b.createdAt || '';
-      return tb.localeCompare(ta);
-    });
+    const pinnedItems = localItems.filter((it) => Boolean(it.pinned));
+    const unpinnedItems = localItems
+      .filter((it) => !it.pinned)
+      .sort((a, b) => {
+        const ta = a.updatedAt || a.createdAt || '';
+        const tb = b.updatedAt || b.createdAt || '';
+        return tb.localeCompare(ta);
+      });
     const cols = 4;
     const gapX = 28;
     const gapY = 28;
     const colWidth = 260;
     const rowHeight = 195;
-    const arranged = sorted.map((it, idx) => ({
+    const maxPinnedBottom = pinnedItems.reduce((acc, it) => Math.max(acc, it.y + it.h), 0);
+    const startY = pinnedItems.length > 0 ? Math.max(48, maxPinnedBottom + 36) : 48;
+    const arrangedUnpinned = unpinnedItems.map((it, idx) => ({
       ...it,
       x: 48 + (idx % cols) * (colWidth + gapX),
-      y: 48 + Math.floor(idx / cols) * (rowHeight + gapY),
-      zIndex: it.pinned ? 100 + (sorted.length - idx) : idx + 1,
+      y: startY + Math.floor(idx / cols) * (rowHeight + gapY),
+      zIndex: idx + 1,
     }));
+    const arranged = [...pinnedItems, ...arrangedUnpinned];
     const nextBoard: BoardData = { items: arranged, links: localLinks };
     setLocalItems(arranged);
     setSaveState('saving');
     try {
       await onSave(nextBoard);
       setSaveState('saved');
-      onNotify?.('Board items arranged (pinned first)');
+      onNotify?.(
+        pinnedItems.length > 0
+          ? 'Unpinned items arranged (pinned cards kept locked)'
+          : 'Board items arranged'
+      );
     } catch (err) {
       setSaveState('error');
       onNotify?.((err as Error).message || 'Failed to arrange board');
@@ -925,7 +934,7 @@ export function LevelBoard({
                   key={item.id}
                   onClick={() => handleCardClick(item.id)}
                   onMouseDown={(e) => {
-                    if (!canWrite) return;
+                    if (!canWrite || item.pinned) return;
                     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
                     const maxZ = localItems.reduce((acc, it) => Math.max(acc, Number(it.zIndex) || 0), 0);
                     setLocalItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, zIndex: maxZ + 1 } : it)));
@@ -951,7 +960,7 @@ export function LevelBoard({
                     }`,
                     borderRadius: 12,
                     overflow: 'visible',
-                    cursor: linkSourceId ? 'crosshair' : canWrite ? 'grab' : 'pointer',
+                    cursor: linkSourceId ? 'crosshair' : !canWrite || item.pinned ? 'pointer' : 'grab',
                     userSelect: 'none',
                     display: 'flex',
                     flexDirection: 'column',
@@ -1163,14 +1172,19 @@ export function LevelBoard({
                       {item.authorName || 'Local'}
                       {item.updatedAt ? ` · ${formatShortTime(item.updatedAt)}` : ''}
                     </span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, paddingRight: canWrite ? 10 : 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, paddingRight: canWrite && !item.pinned ? 10 : 0 }}>
+                      {item.pinned && (
+                        <span title="Pinned (position locked)" style={{ display: 'inline-flex', alignItems: 'center', gap: 2, color: item.color }}>
+                          <Lock size={9} />
+                        </span>
+                      )}
                       {commentCount > 0 && (
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                           <MessageSquare size={10} /> {commentCount}
                         </span>
                       )}
                     </div>
-                    {canWrite && (
+                    {canWrite && !item.pinned && (
                       <div
                         title="Drag to resize"
                         onMouseDown={(e) => {
@@ -1422,25 +1436,25 @@ export function LevelBoard({
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
               <div className="field">
-                <label>Width</label>
+                <label>Width {selected.pinned ? '(Locked)' : ''}</label>
                 <input
                   className="input"
                   type="number"
                   min={160}
                   max={720}
-                  disabled={!canWrite}
+                  disabled={!canWrite || Boolean(selected.pinned)}
                   value={selected.w}
                   onChange={(e) => scheduleItemPatch(selected.id, { w: Number(e.target.value) || 240 })}
                 />
               </div>
               <div className="field">
-                <label>Height</label>
+                <label>Height {selected.pinned ? '(Locked)' : ''}</label>
                 <input
                   className="input"
                   type="number"
                   min={96}
                   max={640}
-                  disabled={!canWrite}
+                  disabled={!canWrite || Boolean(selected.pinned)}
                   value={selected.h}
                   onChange={(e) => scheduleItemPatch(selected.id, { h: Number(e.target.value) || 155 })}
                 />

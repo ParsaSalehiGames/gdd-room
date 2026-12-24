@@ -1325,6 +1325,16 @@ export async function updateBoardItem(rootPath, itemId, patch, actor = { id: 'lo
         allowedPatch[k] = patch[k];
       }
     }
+    // Keep pinned cards locked in place (x, y, w, h) unless explicitly unpinned
+    const remainsPinned =
+      Boolean(existing.pinned) &&
+      !(Object.prototype.hasOwnProperty.call(allowedPatch, 'pinned') && allowedPatch.pinned === false);
+    if (remainsPinned) {
+      delete allowedPatch.x;
+      delete allowedPatch.y;
+      delete allowedPatch.w;
+      delete allowedPatch.h;
+    }
     const merged = normalizeBoardItem({
       ...existing,
       ...allowedPatch,

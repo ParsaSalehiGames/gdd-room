@@ -238,6 +238,15 @@ try {
   assert.equal(syncEdit.payload.item.color, '#ec4899');
   assert.equal(syncEdit.payload.item.pinned, true);
 
+  // Verify pinned note stays locked in x/y/w/h until unpinned
+  const lockedMoveRes = await httpReq('PATCH', `/api/projects/${projA.id}/board/items/${noteId}`, {
+    cookie: aliCookie,
+    body: { x: 999, y: 999, w: 500, h: 400 },
+  });
+  assert.equal(lockedMoveRes.status, 200);
+  assert.equal(lockedMoveRes.data.item.x, 260, 'Pinned note x must remain locked');
+  assert.equal(lockedMoveRes.data.item.y, 300, 'Pinned note y must remain locked');
+
   const commentRes = await httpReq('POST', `/api/projects/${projA.id}/board/items/${noteId}/comments`, {
     cookie: aliCookie,
     body: { text: 'Check audio cue before enrage!' },
